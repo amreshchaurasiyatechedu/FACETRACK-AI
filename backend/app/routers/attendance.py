@@ -1,0 +1,1549 @@
+import json
+import secrets
+from datetime import date, datetime, timedelta, timezone
+from html import escape
+from io import BytesIO
+from math import isfinite
+import uuid
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+
+from app.core.config import settings
+from app.db import get_db
+from app.dependencies import current_user, managed_department_ids, require_manager
+from app.models import (
+    AttendancePolicy,
+    AttendanceHoliday,
+    AttendanceCorrectionRequest,
+    AttendanceRecord,
+    AuditLog,
+    Department,
+    FaceProfile,
+    LivenessChallenge,
+    LocationVerification,
+    Organization,
+    RecognitionAttempt,
+    Site,
+    User,
+    utcnow,
+)
+from app.schemas import AttendanceResponse, CorrectionCreate, CorrectionReview
+from app.services.attendance import attendance_metrics, is_working_day, organization_today
+from app.services.face import (
+    FaceSpoofDetectedError,
+    FaceVerificationError,
+    LivenessVerificationError,
+    compare_encrypted_embedding,
+    create_encrypted_embedding,
+    encrypted_embedding_distance,
+    verify_liveness_challenge,
+)
+from app.services.geolocation import distance_meters
+from app.services.reports import (
+    ReportTooLargeError,
+    build_report,
+)
+
+router = APIRouter(prefix="/attendance", tags=["attendance"])
+
+
+async def read_image(image: UploadFile) -> bytes:
+    if image.content_type not in {"image/jpeg", "image/png", "image/webp"}:
+        raise HTTPException(status_code=415, detail="Upload a JPEG, PNG, or WebP image")
+    contents = await image.read(settings.max_image_bytes + 1)
+    if len(contents) > settings.max_image_bytes:
+        raise HTTPException(status_code=413, detail="Image exceeds the upload limit")
+    return contents
+
+
+async def read_challenge_frames(frames: list[UploadFile]) -> list[bytes]:
+    if not 8 <= len(frames) <= 32:
+        raise HTTPException(status_code=422, detail="Capture 8 to 32 frames during the liveness challenge")
+    captured: list[bytes] = []
+    total_bytes = 0
+    for frame in frames:
+        content = await read_image(frame)
+        total_bytes += len(content)
+        if total_bytes > settings.max_liveness_upload_bytes:
+            raise HTTPException(status_code=413, detail="Liveness capture exceeds the total upload limit")
+        captured.append(content)
+    return captured
+
+
+def _recognition_attempt(db: Session, user_id: int, operation: str, success: bool, reason: str) -> None:
+    db.add(
+        RecognitionAttempt(
+            user_id=user_id,
+            operation=operation,
+            success=success,
+            reason=reason[:120],
+        )
+    )
+    db.commit()
+
+
+def _check_site_location(
+    policy: AttendancePolicy,
+    site: Site,
+    latitude: float | None,
+    longitude: float | None,
+    accuracy_meters: float | None,
+) -> tuple[bool, float | None, float | None, float | None, float | None]:
+    if not policy.require_location:
+        return False, None, None, None, None
+    if latitude is None or longitude is None or accuracy_meters is None:
+        raise HTTPException(status_code=422, detail="Location coordinates and accuracy are required")
+    if not all(isfinite(value) for value in (latitude, longitude, accuracy_meters)):
+        raise HTTPException(status_code=422, detail="Location coordinates and accuracy must be finite numbers")
+    max_accuracy = min(policy.max_gps_accuracy_meters, settings.max_gps_accuracy_meters)
+    if accuracy_meters > max_accuracy:
+        raise HTTPException(status_code=422, detail=f"GPS accuracy must be within {max_accuracy:.0f} meters")
+    distance = distance_meters(latitude, longitude, site.latitude, site.longitude)
+    if distance > site.radius_meters:
+        raise HTTPException(status_code=403, detail=f"Outside the authorized geofence ({distance:.0f} m away)")
+    return True, latitude, longitude, accuracy_meters, distance
+
+
+def _attendance_payload(
+    record: AttendanceRecord,
+    policy: AttendancePolicy,
+    **related: object,
+) -> dict[str, object]:
+    payload = {column.name: getattr(record, column.name) for column in AttendanceRecord.__table__.columns}
+    payload.update(attendance_metrics(record, policy))
+    payload.update(related)
+    return payload
+
+
+def _policy_for_organization(db: Session, organization_id: int) -> AttendancePolicy:
+    policy = db.scalar(select(AttendancePolicy).where(AttendancePolicy.organization_id == organization_id))
+    if policy is None:
+        raise HTTPException(status_code=409, detail="Attendance policy is not configured")
+    return policy
+
+
+def _holidays_between(
+    db: Session,
+    organization_id: int,
+    first_day: date,
+    last_day: date,
+) -> set[date]:
+    return set(
+        db.scalars(
+            select(AttendanceHoliday.holiday_date).where(
+                AttendanceHoliday.organization_id == organization_id,
+                AttendanceHoliday.holiday_date >= first_day,
+                AttendanceHoliday.holiday_date <= last_day,
+            )
+        )
+    )
+
+
+def _as_organization_utc(value: datetime, policy: AttendancePolicy) -> datetime:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=ZoneInfo(policy.timezone))
+    return value.astimezone(timezone.utc)
+
+
+async def _verify_live_face(
+    user: User,
+    policy: AttendancePolicy,
+    challenge_id: str | None,
+    frames: list[UploadFile] | None,
+    db: Session,
+    operation: str,
+) -> float | None:
+    if not policy.require_face:
+        return None
+    if user.face_embedding is None or user.face_consent_at is None:
+        raise HTTPException(status_code=409, detail="Enroll your face with consent before attendance")
+    if challenge_id is None or frames is None:
+        raise HTTPException(status_code=422, detail="A live liveness challenge is required")
+    try:
+        actions = _consume_challenge(db, user.id, challenge_id)
+        frame_bytes = await read_challenge_frames(frames)
+        await run_in_threadpool(verify_liveness_challenge, frame_bytes, actions)
+        distance = await run_in_threadpool(
+            compare_encrypted_embedding, frame_bytes[-1], user.face_embedding
+        )
+    except LivenessVerificationError as exc:
+        _recognition_attempt(db, user.id, operation, False, f"liveness_{exc.status}")
+        status_code = 403 if exc.status == "failed" else 422
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    except FaceSpoofDetectedError as exc:
+        _recognition_attempt(db, user.id, operation, False, "liveness_failed")
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FaceVerificationError as exc:
+        _recognition_attempt(db, user.id, operation, False, "verification_failed")
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HTTPException:
+        _recognition_attempt(db, user.id, operation, False, "challenge_rejected")
+        raise
+    if distance > policy.face_distance_threshold:
+        _recognition_attempt(db, user.id, operation, False, "face_mismatch")
+        raise HTTPException(status_code=403, detail="Face verification did not match the enrolled profile")
+    db.add(RecognitionAttempt(user_id=user.id, operation=operation, success=True, reason="verified"))
+    db.flush()
+    return distance
+
+
+def _consume_challenge(
+    db: Session,
+    user_id: int,
+    challenge_id: str,
+) -> list[str]:
+    challenge = db.scalar(
+        select(LivenessChallenge)
+        .where(LivenessChallenge.id == challenge_id)
+        .with_for_update()
+    )
+    now = utcnow()
+    expires_at = challenge.expires_at if challenge else now
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if (
+        challenge is None
+        or challenge.user_id != user_id
+        or challenge.used_at is not None
+        or expires_at <= now
+    ):
+        raise HTTPException(status_code=422, detail="Liveness challenge is invalid, expired, or already used")
+    try:
+        actions = json.loads(challenge.actions_json)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Liveness challenge is malformed") from exc
+    if (
+        not isinstance(actions, list)
+        or len(actions) != 2
+        or any(not isinstance(action, str) for action in actions)
+        or set(actions) != {"blink", "turn_head"}
+    ):
+        raise HTTPException(status_code=422, detail="Liveness challenge is malformed")
+    challenge.used_at = now
+    db.commit()
+    return actions
+
+
+@router.post("/liveness/challenge")
+def create_liveness_challenge(
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    recent_challenges = db.scalar(
+        select(func.count(LivenessChallenge.id)).where(
+            LivenessChallenge.user_id == user.id,
+            LivenessChallenge.created_at >= utcnow() - timedelta(minutes=5),
+        )
+    ) or 0
+    if recent_challenges >= 10:
+        raise HTTPException(status_code=429, detail="Too many liveness challenges. Try again later.")
+    actions = secrets.SystemRandom().sample(["blink", "turn_head"], 2)
+    challenge = LivenessChallenge(
+        id=str(uuid.uuid4()),
+        user_id=user.id,
+        actions_json=json.dumps(actions),
+        expires_at=utcnow() + timedelta(minutes=2),
+    )
+    db.add(challenge)
+    db.commit()
+    prompts = {"blink": "Blink naturally", "turn_head": "Turn your head slightly to either side, then face the camera"}
+    return {
+        "challenge_id": challenge.id,
+        "actions": [{"action": action, "prompt": prompts[action]} for action in actions],
+        "expires_in_seconds": 120,
+    }
+
+
+@router.post("/enroll", status_code=status.HTTP_204_NO_CONTENT)
+async def enroll_face(
+    challenge_id: str = Form(...),
+    consent: bool = Form(...),
+    frames: list[UploadFile] = File(...),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> None:
+    if not consent:
+        _recognition_attempt(db, user.id, "enrollment", False, "consent_missing")
+        raise HTTPException(status_code=422, detail="Explicit biometric consent is required")
+    if user.face_embedding is not None:
+        _recognition_attempt(db, user.id, "enrollment", False, "already_enrolled")
+        raise HTTPException(status_code=409, detail="Delete your existing face profile before enrolling again")
+    try:
+        actions = _consume_challenge(db, user.id, challenge_id)
+        frame_bytes = await read_challenge_frames(frames)
+        await run_in_threadpool(verify_liveness_challenge, frame_bytes, actions)
+        embedding = await run_in_threadpool(create_encrypted_embedding, frame_bytes[-1])
+        db.execute(
+            select(Organization.id)
+            .where(Organization.id == user.organization_id)
+            .with_for_update()
+        )
+        existing_profiles = db.scalars(
+            select(FaceProfile.encrypted_embedding)
+            .join(User, User.id == FaceProfile.user_id)
+            .where(
+                User.organization_id == user.organization_id,
+                User.id != user.id,
+                User.is_active.is_(True),
+            )
+        )
+        for existing in existing_profiles:
+            if existing and await run_in_threadpool(
+                encrypted_embedding_distance, embedding, existing
+            ) <= settings.face_distance_threshold:
+                raise HTTPException(status_code=409, detail="This face profile is already enrolled to another account")
+        user.face_embedding = embedding
+        user.face_consent_at = utcnow()
+        db.add(RecognitionAttempt(user_id=user.id, operation="enrollment", success=True, reason="verified"))
+        db.commit()
+    except LivenessVerificationError as exc:
+        _recognition_attempt(db, user.id, "enrollment", False, f"liveness_{exc.status}")
+        status_code = 403 if exc.status == "failed" else 422
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    except FaceSpoofDetectedError as exc:
+        _recognition_attempt(db, user.id, "enrollment", False, "liveness_failed")
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FaceVerificationError as exc:
+        _recognition_attempt(db, user.id, "enrollment", False, "verification_failed")
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HTTPException as exc:
+        reason = "duplicate_profile" if exc.status_code == 409 else "challenge_rejected"
+        _recognition_attempt(db, user.id, "enrollment", False, reason)
+        raise
+
+
+@router.delete("/face-profile", status_code=status.HTTP_204_NO_CONTENT)
+def delete_face_profile(
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> None:
+    user.face_embedding = None
+    user.face_consent_at = None
+    db.commit()
+
+
+@router.post("/check-in", response_model=AttendanceResponse, status_code=status.HTTP_201_CREATED)
+async def check_in(
+    site_id: int = Form(...),
+    latitude: float | None = Form(default=None, ge=-90, le=90),
+    longitude: float | None = Form(default=None, ge=-180, le=180),
+    accuracy_meters: float | None = Form(default=None, gt=0),
+    challenge_id: str | None = Form(default=None),
+    frames: list[UploadFile] | None = File(default=None),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> AttendanceRecord:
+    policy = _policy_for_organization(db, user.organization_id)
+    site = db.scalar(
+        select(Site).where(
+            Site.id == site_id, Site.organization_id == user.organization_id, Site.is_active
+        )
+    )
+    if site is None:
+        raise HTTPException(status_code=404, detail="Active attendance site not found")
+    if site.department_ids and user.role != "admin":
+        eligible_departments = (
+            set(managed_department_ids(db, user))
+            if user.role == "manager"
+            else ({user.department_id} if user.department_id is not None else set())
+        )
+        if not eligible_departments.intersection(site.department_ids):
+            raise HTTPException(status_code=403, detail="This attendance location is not assigned to your department")
+
+    location_verified, latitude, longitude, accuracy_meters, distance = _check_site_location(
+        policy, site, latitude, longitude, accuracy_meters
+    )
+    face_distance = await _verify_live_face(
+        user, policy, challenge_id, frames, db, "check_in"
+    )
+    face_verified = face_distance is not None
+
+    now = datetime.now(timezone.utc)
+    record = AttendanceRecord(
+        organization_id=user.organization_id,
+        user_id=user.id,
+        site_id=site.id,
+        work_date=organization_today(policy, now).isoformat(),
+        checked_in_at=now,
+        latitude=latitude,
+        longitude=longitude,
+        gps_accuracy_meters=accuracy_meters,
+        check_in_distance_meters=distance,
+        face_distance=face_distance,
+        face_verified=face_verified,
+        location_verified=location_verified,
+    )
+    if location_verified and (
+        latitude is None or longitude is None or accuracy_meters is None or distance is None
+    ):
+        raise HTTPException(status_code=422, detail="Verified location data is incomplete")
+    record.location_verifications.append(
+        LocationVerification(
+            user=user,
+            site=site,
+            action="check_in",
+            latitude=latitude,
+            longitude=longitude,
+            accuracy_meters=accuracy_meters,
+            distance_meters=distance,
+            verified=location_verified,
+        )
+    )
+    db.add(record)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Attendance has already been recorded today") from exc
+    db.refresh(record)
+    return _attendance_payload(record, policy)
+
+
+@router.post("/check-out", response_model=AttendanceResponse)
+async def check_out(
+    latitude: float | None = Form(default=None, ge=-90, le=90),
+    longitude: float | None = Form(default=None, ge=-180, le=180),
+    accuracy_meters: float | None = Form(default=None, gt=0),
+    challenge_id: str | None = Form(default=None),
+    frames: list[UploadFile] | None = File(default=None),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> AttendanceRecord:
+    policy = _policy_for_organization(db, user.organization_id)
+    today = organization_today(policy).isoformat()
+    record = db.scalar(
+        select(AttendanceRecord).where(
+            AttendanceRecord.user_id == user.id,
+            AttendanceRecord.work_date == today,
+        ).with_for_update()
+    )
+    if record is None:
+        raise HTTPException(status_code=404, detail="No check-in was found for today")
+    if record.checked_out_at is not None:
+        raise HTTPException(status_code=409, detail="You have already checked out today")
+    site = db.get(Site, record.site_id)
+    if site is None or not site.is_active:
+        raise HTTPException(status_code=409, detail="Attendance policy or check-in location is unavailable")
+    location_verified, latitude, longitude, accuracy_meters, distance = _check_site_location(
+        policy, site, latitude, longitude, accuracy_meters
+    )
+    face_distance = await _verify_live_face(
+        user, policy, challenge_id, frames, db, "check_out"
+    )
+    checked_out_at = utcnow()
+    checked_in_at = record.checked_in_at
+    if checked_in_at.tzinfo is None:
+        checked_in_at = checked_in_at.replace(tzinfo=timezone.utc)
+    if checked_out_at <= checked_in_at:
+        raise HTTPException(status_code=422, detail="Check-out time must be after check-in time")
+    result = db.execute(
+        update(AttendanceRecord)
+        .where(
+            AttendanceRecord.id == record.id,
+            AttendanceRecord.checked_out_at.is_(None),
+        )
+        .values(
+            checked_out_at=checked_out_at,
+            check_out_latitude=latitude,
+            check_out_longitude=longitude,
+            check_out_gps_accuracy_meters=accuracy_meters,
+            check_out_distance_meters=distance,
+            check_out_location_verified=location_verified,
+            face_verified=record.face_verified or face_distance is not None,
+            face_distance=face_distance if face_distance is not None else record.face_distance,
+        )
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Attendance has already been checked out")
+    if location_verified and (
+        latitude is None or longitude is None or accuracy_meters is None or distance is None
+    ):
+        db.rollback()
+        raise HTTPException(status_code=422, detail="Verified location data is incomplete")
+    db.add(
+        LocationVerification(
+            attendance=record,
+            user=user,
+            site=site,
+            action="check_out",
+            latitude=latitude,
+            longitude=longitude,
+            accuracy_meters=accuracy_meters,
+            distance_meters=distance,
+            verified=location_verified,
+        )
+    )
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Attendance has already been checked out") from exc
+    db.refresh(record)
+    return _attendance_payload(record, policy)
+
+
+@router.get("/records", response_model=list[AttendanceResponse])
+def records(
+    mine: bool = Query(default=False),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> list[dict[str, object]]:
+    policy = _policy_for_organization(db, user.organization_id)
+    query = (
+        select(AttendanceRecord, User.full_name, User.email, Site.name)
+        .join(User, AttendanceRecord.user_id == User.id)
+        .join(Site, AttendanceRecord.site_id == Site.id)
+        .where(AttendanceRecord.organization_id == user.organization_id)
+    )
+    if mine or user.role not in ("admin", "manager"):
+        query = query.where(AttendanceRecord.user_id == user.id)
+    elif user.role == "manager":
+        department_ids = managed_department_ids(db, user)
+        if not department_ids:
+            return []
+        query = query.where(User.department_id.in_(department_ids))
+    rows = db.execute(query.order_by(AttendanceRecord.checked_in_at.desc()).limit(500))
+    return [
+        _attendance_payload(
+            record,
+            policy,
+            full_name=full_name,
+            email=email,
+            site_name=site_name,
+        )
+        for record, full_name, email, site_name in rows
+    ]
+
+
+@router.get("/monthly")
+def monthly_attendance(
+    month: str | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    policy = _policy_for_organization(db, user.organization_id)
+    today = organization_today(policy)
+    try:
+        first_day = date.fromisoformat(f"{month or today.strftime('%Y-%m')}-01")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Month must use YYYY-MM format") from exc
+    if first_day > today.replace(day=1):
+        raise HTTPException(status_code=422, detail="Future months are not available")
+    if first_day.month == 12:
+        next_month = date(first_day.year + 1, 1, 1)
+    else:
+        next_month = date(first_day.year, first_day.month + 1, 1)
+    last_day = min(today, next_month - timedelta(days=1))
+    holidays = _holidays_between(db, user.organization_id, first_day, last_day)
+    rows = db.scalars(
+        select(AttendanceRecord)
+        .where(
+            AttendanceRecord.user_id == user.id,
+            AttendanceRecord.work_date >= first_day.isoformat(),
+            AttendanceRecord.work_date <= last_day.isoformat(),
+        )
+        .order_by(AttendanceRecord.work_date.desc())
+    )
+    records_found = list(rows)
+    scheduled_days = [
+        first_day + timedelta(days=day_offset)
+        for day_offset in range((last_day - first_day).days + 1)
+        if is_working_day(first_day + timedelta(days=day_offset), holidays)
+    ]
+    elapsed_working_days = sum(day < today for day in scheduled_days)
+    scheduled_day_set = set(scheduled_days)
+    present_dates = {date.fromisoformat(record.work_date) for record in records_found}
+    absent_days = sum(day < today and day not in present_dates for day in scheduled_days)
+    record_payloads = [_attendance_payload(record, policy) for record in records_found]
+    scheduled_payloads = [
+        payload
+        for record, payload in zip(records_found, record_payloads)
+        if date.fromisoformat(record.work_date) in scheduled_day_set
+    ]
+    completed_payloads = [
+        payload
+        for record, payload in zip(records_found, record_payloads)
+        if date.fromisoformat(record.work_date) in scheduled_day_set
+        and date.fromisoformat(record.work_date) < today
+    ]
+    full_days = sum(item["day_status"] == "full_day" for item in scheduled_payloads)
+    half_days = sum(item["day_status"] == "half_day" for item in scheduled_payloads)
+    incomplete_days = sum(item["day_status"] == "incomplete" for item in scheduled_payloads)
+    late_days = sum(item["late_minutes"] > 0 for item in scheduled_payloads)
+    early_departure_days = sum(item["early_departure_minutes"] > 0 for item in scheduled_payloads)
+    attendance_units = sum(
+        1.0 if item["day_status"] == "full_day" else
+        0.5 if item["day_status"] == "half_day" else 0.0
+        for item in completed_payloads
+    )
+    return {
+        "month": first_day.strftime("%Y-%m"),
+        "today": today.isoformat(),
+        "timezone": policy.timezone,
+        "attendance_days": len(records_found),
+        "working_days_so_far": elapsed_working_days,
+        "elapsed_working_days": elapsed_working_days,
+        "full_days": full_days,
+        "half_days": half_days,
+        "incomplete_days": incomplete_days,
+        "late_days": late_days,
+        "early_departure_days": early_departure_days,
+        "absent_days": absent_days,
+        "attendance_percentage": (
+            round(attendance_units * 100 / elapsed_working_days, 1)
+            if elapsed_working_days
+            else 0
+        ),
+        "holidays": sorted(day.isoformat() for day in holidays),
+        "records": record_payloads,
+    }
+
+
+@router.post("/corrections", status_code=status.HTTP_201_CREATED)
+def request_correction(
+    payload: CorrectionCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    if payload.requested_check_in is None and payload.requested_check_out is None:
+        raise HTTPException(status_code=422, detail="Provide at least one requested time correction")
+    record = db.scalar(
+        select(AttendanceRecord).where(
+            AttendanceRecord.id == payload.attendance_id,
+            AttendanceRecord.user_id == user.id,
+            AttendanceRecord.organization_id == user.organization_id,
+        )
+    )
+    if record is None:
+        raise HTTPException(status_code=404, detail="Attendance record not found")
+    correction = AttendanceCorrectionRequest(
+        organization_id=user.organization_id,
+        user_id=user.id,
+        attendance_id=record.id,
+        reason=payload.reason,
+        requested_check_in=payload.requested_check_in,
+        requested_check_out=payload.requested_check_out,
+    )
+    db.add(correction)
+    db.commit()
+    return {"id": correction.id, "status": correction.status, "created_at": correction.created_at}
+
+
+@router.get("/corrections")
+def list_corrections(
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> list[dict[str, object]]:
+    query = select(
+        AttendanceCorrectionRequest,
+        User.full_name,
+        User.email,
+    ).join(User, User.id == AttendanceCorrectionRequest.user_id).where(
+        AttendanceCorrectionRequest.organization_id == user.organization_id
+    )
+    if user.role not in ("admin", "manager"):
+        query = query.where(AttendanceCorrectionRequest.user_id == user.id)
+    elif user.role == "manager":
+        department_ids = managed_department_ids(db, user)
+        if not department_ids:
+            return []
+        query = query.where(User.department_id.in_(department_ids))
+    requests = db.execute(
+        query.order_by(AttendanceCorrectionRequest.created_at.desc()).limit(500)
+    )
+    return [
+        {
+            "id": item.id,
+            "attendance_id": item.attendance_id,
+            "user_id": item.user_id,
+            "full_name": full_name,
+            "email": email,
+            "reason": item.reason,
+            "requested_check_in": item.requested_check_in,
+            "requested_check_out": item.requested_check_out,
+            "status": item.status,
+            "created_at": item.created_at,
+            "reviewed_at": item.reviewed_at,
+        }
+        for item, full_name, email in requests
+    ]
+
+
+@router.post("/corrections/{request_id}/review")
+def review_correction(
+    request_id: int,
+    payload: CorrectionReview,
+    actor: User = Depends(require_manager),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    correction = db.scalar(
+        select(AttendanceCorrectionRequest).where(
+            AttendanceCorrectionRequest.id == request_id,
+            AttendanceCorrectionRequest.organization_id == actor.organization_id,
+        )
+    )
+    if correction is None:
+        raise HTTPException(status_code=404, detail="Correction request not found")
+    if actor.role == "manager":
+        department_ids = managed_department_ids(db, actor)
+        owner = db.get(User, correction.user_id)
+        if owner is None or owner.department_id not in department_ids:
+            raise HTTPException(status_code=403, detail="You may review requests only for assigned departments")
+    if correction.status != "pending":
+        raise HTTPException(status_code=409, detail="Correction request has already been reviewed")
+    if correction.user_id == actor.id:
+        raise HTTPException(status_code=403, detail="You cannot review your own correction request")
+
+    now = utcnow()
+    correction.status = "approved" if payload.approve else "rejected"
+    correction.reviewer_id = actor.id
+    correction.reviewed_at = now
+    if payload.approve:
+        record = db.get(AttendanceRecord, correction.attendance_id)
+        if record is None or record.user_id != correction.user_id:
+            raise HTTPException(status_code=409, detail="Attendance record is unavailable")
+        policy = _policy_for_organization(db, actor.organization_id)
+        requested_check_in = (
+            _as_organization_utc(correction.requested_check_in, policy)
+            if correction.requested_check_in is not None
+            else None
+        )
+        requested_check_out = (
+            _as_organization_utc(correction.requested_check_out, policy)
+            if correction.requested_check_out is not None
+            else None
+        )
+        check_in_time = requested_check_in or _as_organization_utc(record.checked_in_at, policy)
+        check_out_time = requested_check_out
+        if check_out_time is None and record.checked_out_at is not None:
+            check_out_time = _as_organization_utc(record.checked_out_at, policy)
+        expected_day = date.fromisoformat(record.work_date)
+        if check_in_time.astimezone(ZoneInfo(policy.timezone)).date() != expected_day:
+            raise HTTPException(status_code=422, detail="Corrected check-in must remain on the attendance work date")
+        if check_out_time is not None and check_out_time.astimezone(ZoneInfo(policy.timezone)).date() != expected_day:
+            raise HTTPException(status_code=422, detail="Corrected check-out must remain on the attendance work date")
+        if check_out_time is not None and check_out_time <= check_in_time:
+            raise HTTPException(status_code=422, detail="Check-out time must be after check-in time")
+        if requested_check_in is not None:
+            record.checked_in_at = requested_check_in
+        if requested_check_out is not None:
+            record.checked_out_at = requested_check_out
+    db.add(
+        AuditLog(
+            organization_id=actor.organization_id,
+            actor_id=actor.id,
+            action=f"attendance_correction.{correction.status}",
+            target_type="attendance_correction",
+            target_id=str(correction.id),
+        )
+    )
+    db.commit()
+    return {"id": correction.id, "status": correction.status}
+
+
+@router.get("/summary")
+def summary(user: User = Depends(require_manager), db: Session = Depends(get_db)) -> dict[str, int | str]:
+    policy = _policy_for_organization(db, user.organization_id)
+    today = organization_today(policy)
+    present_query = select(func.count(AttendanceRecord.id)).join(User, AttendanceRecord.user_id == User.id).where(
+        AttendanceRecord.organization_id == user.organization_id,
+        AttendanceRecord.work_date == today.isoformat(),
+    )
+    staff_query = select(func.count(User.id)).where(User.organization_id == user.organization_id, User.is_active)
+    attendance_query = (
+        select(AttendanceRecord)
+        .join(User, AttendanceRecord.user_id == User.id)
+        .where(
+            AttendanceRecord.organization_id == user.organization_id,
+            AttendanceRecord.work_date == today.isoformat(),
+        )
+    )
+    if user.role == "manager":
+        department_ids = managed_department_ids(db, user)
+        present_query = present_query.where(User.department_id.in_(department_ids)) if department_ids else present_query.where(False)
+        staff_query = staff_query.where(User.department_id.in_(department_ids)) if department_ids else staff_query.where(False)
+        attendance_query = (
+            attendance_query.where(User.department_id.in_(department_ids))
+            if department_ids
+            else attendance_query.where(False)
+        )
+    present = db.scalar(present_query) or 0
+    staff = db.scalar(staff_query) or 0
+    attendance_today = list(db.scalars(attendance_query))
+    today_metrics = [attendance_metrics(record, policy) for record in attendance_today]
+    holidays = _holidays_between(db, user.organization_id, today, today)
+    now_local = datetime.now(timezone.utc).astimezone(ZoneInfo(policy.timezone))
+    absence_confirmed = (
+        is_working_day(today, holidays)
+        and now_local.time().replace(tzinfo=None) >= policy.office_closing_time
+    )
+    return {
+        "date": today.isoformat(),
+        "timezone": policy.timezone,
+        "present_today": present,
+        "active_users": staff,
+        "not_present": max(0, staff - present),
+        "absent_today": max(0, staff - present) if absence_confirmed else 0,
+        "late_today": sum(item["late_minutes"] > 0 for item in today_metrics),
+        "half_day_today": sum(item["day_status"] == "half_day" for item in today_metrics),
+        "incomplete_today": sum(item["day_status"] == "incomplete" for item in today_metrics),
+        "early_departure_today": sum(item["early_departure_minutes"] > 0 for item in today_metrics),
+    }
+
+
+@router.get("/trend")
+def attendance_trend(
+    user: User = Depends(require_manager),
+    db: Session = Depends(get_db),
+) -> list[dict[str, int | str]]:
+    policy = _policy_for_organization(db, user.organization_id)
+    today = organization_today(policy)
+    start = today - timedelta(days=6)
+    trend_query = (
+        select(AttendanceRecord.work_date, func.count(AttendanceRecord.id))
+        .join(User, AttendanceRecord.user_id == User.id)
+        .where(
+            AttendanceRecord.organization_id == user.organization_id,
+            AttendanceRecord.work_date >= start.isoformat(),
+            AttendanceRecord.work_date <= today.isoformat(),
+        )
+    )
+    if user.role == "manager":
+        department_ids = managed_department_ids(db, user)
+        if not department_ids:
+            return [
+                {
+                    "date": (start + timedelta(days=offset)).isoformat(),
+                    "day": (start + timedelta(days=offset)).strftime("%a"),
+                    "count": 0,
+                }
+                for offset in range(7)
+            ]
+        trend_query = trend_query.where(User.department_id.in_(department_ids))
+    grouped = db.execute(trend_query.group_by(AttendanceRecord.work_date))
+    counts = dict(grouped)
+    return [
+        {
+            "date": (start + timedelta(days=offset)).isoformat(),
+            "day": (start + timedelta(days=offset)).strftime("%a"),
+            "count": int(counts.get((start + timedelta(days=offset)).isoformat(), 0)),
+        }
+        for offset in range(7)
+    ]
+
+
+@router.get("/dashboard")
+def dashboard_data(
+    start_date: date | None = None,
+    end_date: date | None = None,
+    user: User = Depends(require_manager),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    policy = _policy_for_organization(db, user.organization_id)
+    today = organization_today(policy)
+    range_end = end_date or today
+    range_start = start_date or (range_end - timedelta(days=179))
+    if range_start > range_end:
+        raise HTTPException(status_code=422, detail="start_date must not be after end_date")
+    if range_end > today:
+        raise HTTPException(status_code=422, detail="Future attendance dates are not available")
+    if (range_end - range_start).days > 365:
+        raise HTTPException(status_code=422, detail="Dashboard date range cannot exceed 366 days")
+
+    users_query = select(User).where(User.organization_id == user.organization_id, User.is_active.is_(True))
+    if user.role == "manager":
+        department_ids = managed_department_ids(db, user)
+        users_query = (
+            users_query.where(User.department_id.in_(department_ids))
+            if department_ids
+            else users_query.where(False)
+        )
+    active_users = list(db.scalars(users_query.order_by(User.full_name)))
+    attendance_users = [
+        person for person in active_users if person.role in {"employee", "student"}
+    ]
+    attendance_user_ids = {person.id for person in attendance_users}
+    staff_by_id = {person.id: person for person in attendance_users}
+
+    holidays = _holidays_between(db, user.organization_id, range_start, range_end)
+    scheduled_dates = [
+        range_start + timedelta(days=offset)
+        for offset in range((range_end - range_start).days + 1)
+        if is_working_day(range_start + timedelta(days=offset), holidays)
+    ]
+    organization_zone = ZoneInfo(policy.timezone)
+    expected_days_by_department: dict[int | None, int] = {}
+    users_by_department: dict[int | None, list[User]] = {}
+    for person in attendance_users:
+        created_at = person.created_at
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        joined_date = created_at.astimezone(organization_zone).date()
+        expected = sum(day >= joined_date for day in scheduled_dates)
+        users_by_department.setdefault(person.department_id, []).append(person)
+        expected_days_by_department[person.department_id] = (
+            expected_days_by_department.get(person.department_id, 0) + expected
+        )
+
+    data_query = (
+        select(AttendanceRecord, User.full_name, User.email, User.department_id, Site.name)
+        .join(User, User.id == AttendanceRecord.user_id)
+        .join(Site, Site.id == AttendanceRecord.site_id)
+        .where(
+            AttendanceRecord.organization_id == user.organization_id,
+            AttendanceRecord.work_date >= range_start.isoformat(),
+            AttendanceRecord.work_date <= range_end.isoformat(),
+            User.is_active.is_(True),
+            User.role.in_(("employee", "student")),
+        )
+    )
+    if user.role == "manager":
+        department_ids = managed_department_ids(db, user)
+        data_query = data_query.where(User.department_id.in_(department_ids)) if department_ids else data_query.where(False)
+    rows = list(db.execute(data_query.order_by(AttendanceRecord.checked_in_at.desc())))
+    present_today_ids: set[int] = set()
+    late_today = 0
+    attendance_units = 0.0
+    checkins_by_date: dict[str, int] = {}
+    units_by_department: dict[int | None, float] = {}
+    present_by_department: dict[int | None, set[int]] = {}
+    late_by_department: dict[int | None, int] = {}
+    recent_records: list[dict[str, object]] = []
+    for record, full_name, email, department_id, site_name in rows:
+        metrics = attendance_metrics(record, policy)
+        work_day = date.fromisoformat(record.work_date)
+        if is_working_day(work_day, holidays) and record.user_id in attendance_user_ids:
+            created_at = staff_by_id[record.user_id].created_at
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            joined_date = created_at.astimezone(organization_zone).date()
+            if work_day >= joined_date:
+                units = 1.0 if metrics["day_status"] == "full_day" else (
+                    0.5 if metrics["day_status"] == "half_day" else 0.0
+                )
+                attendance_units += units
+                units_by_department[department_id] = units_by_department.get(department_id, 0.0) + units
+        checkins_by_date[record.work_date] = checkins_by_date.get(record.work_date, 0) + 1
+        if len(recent_records) < 500:
+            recent_records.append({
+                **{column.name: getattr(record, column.name) for column in AttendanceRecord.__table__.columns},
+                **metrics,
+                "full_name": full_name,
+                "email": email,
+                "department_id": department_id,
+                "site_name": site_name,
+            })
+
+    today_query = (
+        select(AttendanceRecord, User.department_id)
+        .join(User, User.id == AttendanceRecord.user_id)
+        .where(
+            AttendanceRecord.organization_id == user.organization_id,
+            AttendanceRecord.work_date == today.isoformat(),
+            User.is_active.is_(True),
+            User.role.in_(("employee", "student")),
+        )
+    )
+    if user.role == "manager":
+        department_ids = managed_department_ids(db, user)
+        today_query = today_query.where(User.department_id.in_(department_ids)) if department_ids else today_query.where(False)
+    for record, department_id in db.execute(today_query):
+        metrics = attendance_metrics(record, policy)
+        present_today_ids.add(record.user_id)
+        present_by_department.setdefault(department_id, set()).add(record.user_id)
+        if metrics["late_minutes"] > 0:
+            late_today += 1
+            late_by_department[department_id] = late_by_department.get(department_id, 0) + 1
+
+    now_local = datetime.now(timezone.utc).astimezone(organization_zone)
+    today_holidays = _holidays_between(db, user.organization_id, today, today)
+    absence_confirmed = (
+        is_working_day(today, today_holidays)
+        and now_local.time().replace(tzinfo=None) >= policy.office_closing_time
+    )
+    total_expected_days = sum(expected_days_by_department.values())
+    department_query = select(Department).where(Department.organization_id == user.organization_id)
+    if user.role == "manager":
+        department_ids = managed_department_ids(db, user)
+        department_query = department_query.where(Department.id.in_(department_ids)) if department_ids else department_query.where(False)
+    all_departments = list(db.scalars(department_query))
+    department_names = {department.id: department.name for department in all_departments}
+    department_stats: list[dict[str, object]] = []
+    department_groups = {department.id: users_by_department.get(department.id, []) for department in all_departments}
+    if None in users_by_department:
+        department_groups[None] = users_by_department[None]
+    for department_id, people in department_groups.items():
+        expected = expected_days_by_department.get(department_id, 0)
+        department_stats.append({
+            "department_id": department_id,
+            "department_name": department_names.get(department_id, "Unassigned"),
+            "users": len(people),
+            "present_today": len(present_by_department.get(department_id, set())),
+            "late_today": late_by_department.get(department_id, 0),
+            "attendance_percentage": round(
+                units_by_department.get(department_id, 0.0) * 100 / expected, 1
+            ) if expected else 0,
+        })
+    department_stats.sort(key=lambda item: str(item["department_name"]).lower())
+
+    weekly_start = max(range_start, range_end - timedelta(days=6))
+    weekly_trend = [
+        {
+            "date": (weekly_start + timedelta(days=offset)).isoformat(),
+            "day": (weekly_start + timedelta(days=offset)).strftime("%a"),
+            "count": checkins_by_date.get((weekly_start + timedelta(days=offset)).isoformat(), 0),
+        }
+        for offset in range((range_end - weekly_start).days + 1)
+    ]
+    monthly_counts: dict[str, int] = {}
+    for day, count in checkins_by_date.items():
+        month_key = day[:7]
+        monthly_counts[month_key] = monthly_counts.get(month_key, 0) + count
+    monthly_trend = [
+        {"month": month, "count": monthly_counts[month]}
+        for month in sorted(monthly_counts)
+    ]
+
+    corrections_query = select(AttendanceCorrectionRequest).where(
+        AttendanceCorrectionRequest.organization_id == user.organization_id,
+        AttendanceCorrectionRequest.status == "pending",
+    )
+    corrections_count_query = select(func.count(AttendanceCorrectionRequest.id)).where(
+        AttendanceCorrectionRequest.organization_id == user.organization_id,
+        AttendanceCorrectionRequest.status == "pending",
+    )
+    if user.role == "manager":
+        department_ids = managed_department_ids(db, user)
+        corrections_query = corrections_query.join(User, User.id == AttendanceCorrectionRequest.user_id)
+        if department_ids:
+            corrections_query = corrections_query.where(User.department_id.in_(department_ids))
+            corrections_count_query = corrections_count_query.join(
+                User, User.id == AttendanceCorrectionRequest.user_id
+            ).where(User.department_id.in_(department_ids))
+        else:
+            corrections_query = corrections_query.where(False)
+            corrections_count_query = corrections_count_query.where(False)
+    pending_count = db.scalar(corrections_count_query) or 0
+    pending_rows = db.execute(
+        corrections_query.order_by(AttendanceCorrectionRequest.created_at.desc()).limit(10)
+    )
+    pending_corrections = [
+        {
+            "id": correction.id,
+            "attendance_id": correction.attendance_id,
+            "user_id": correction.user_id,
+            "full_name": (staff_by_id.get(correction.user_id).full_name
+                          if staff_by_id.get(correction.user_id) else "Team member"),
+            "reason": correction.reason,
+            "requested_check_in": correction.requested_check_in,
+            "requested_check_out": correction.requested_check_out,
+            "created_at": correction.created_at,
+        }
+        for correction in pending_rows.scalars()
+    ]
+    return {
+        "today": today.isoformat(),
+        "timezone": policy.timezone,
+        "range_start": range_start.isoformat(),
+        "range_end": range_end.isoformat(),
+        "total_users": len(active_users),
+        "employee_count": sum(person.role == "employee" for person in active_users),
+        "student_count": sum(person.role == "student" for person in active_users),
+        "present_today": len(present_today_ids),
+        "absent_today": max(0, len(attendance_users) - len(present_today_ids)) if absence_confirmed else 0,
+        "late_today": late_today,
+        "attendance_percentage": round(attendance_units * 100 / total_expected_days, 1)
+        if total_expected_days else 0,
+        "department_stats": department_stats,
+        "weekly_trend": weekly_trend,
+        "monthly_trend": monthly_trend,
+        "recent_records": recent_records,
+        "pending_correction_count": pending_count,
+        "pending_corrections": pending_corrections,
+    }
+
+
+@router.get("/my-dashboard")
+def my_dashboard_data(
+    start_date: date | None = None,
+    end_date: date | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    policy = _policy_for_organization(db, user.organization_id)
+    today = organization_today(policy)
+    range_end = end_date or today
+    range_start = start_date or (range_end - timedelta(days=29))
+    if range_start > range_end:
+        raise HTTPException(status_code=422, detail="start_date must not be after end_date")
+    if range_end > today:
+        raise HTTPException(status_code=422, detail="Future attendance dates are not available")
+    if (range_end - range_start).days > 365:
+        raise HTTPException(status_code=422, detail="Dashboard date range cannot exceed 366 days")
+
+    zone = ZoneInfo(policy.timezone)
+    created_at = user.created_at
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    joined_date = created_at.astimezone(zone).date()
+    holidays = _holidays_between(db, user.organization_id, range_start, range_end)
+    scheduled_dates = [
+        range_start + timedelta(days=offset)
+        for offset in range((range_end - range_start).days + 1)
+        if is_working_day(range_start + timedelta(days=offset), holidays)
+        and range_start + timedelta(days=offset) >= joined_date
+    ]
+    now_local = datetime.now(timezone.utc).astimezone(zone)
+    completed_dates = [
+        day for day in scheduled_dates
+        if day < today or (
+            day == today
+            and now_local.time().replace(tzinfo=None) >= policy.office_closing_time
+        )
+    ]
+    query = (
+        select(AttendanceRecord, Site.name)
+        .join(Site, Site.id == AttendanceRecord.site_id)
+        .where(
+            AttendanceRecord.organization_id == user.organization_id,
+            AttendanceRecord.user_id == user.id,
+            AttendanceRecord.work_date >= range_start.isoformat(),
+            AttendanceRecord.work_date <= range_end.isoformat(),
+        )
+        .order_by(AttendanceRecord.work_date.desc(), AttendanceRecord.id.desc())
+    )
+    rows = list(db.execute(query))
+    records: list[dict[str, object]] = []
+    present_dates: set[date] = set()
+    full_days = half_days = incomplete_days = late_days = 0
+    worked_minutes = 0
+    attendance_units = 0.0
+    for record, site_name in rows:
+        metrics = attendance_metrics(record, policy)
+        work_day = date.fromisoformat(record.work_date)
+        present_dates.add(work_day)
+        full_days += metrics["day_status"] == "full_day"
+        half_days += metrics["day_status"] == "half_day"
+        incomplete_days += metrics["day_status"] == "incomplete"
+        late_days += metrics["late_minutes"] > 0
+        worked_minutes += metrics["worked_minutes"] or 0
+        if work_day in completed_dates:
+            attendance_units += (
+                1.0 if metrics["day_status"] == "full_day"
+                else 0.5 if metrics["day_status"] == "half_day"
+                else 0.0
+            )
+        records.append({
+            **_attendance_payload(record, policy, site_name=site_name),
+            "checked_in_at": _as_organization_utc(record.checked_in_at, policy).astimezone(zone).isoformat(),
+            "checked_out_at": (
+                _as_organization_utc(record.checked_out_at, policy).astimezone(zone).isoformat()
+                if record.checked_out_at else None
+            ),
+        })
+
+    trend_start = max(range_start, range_end - timedelta(days=29))
+    trend = [
+        {
+            "date": (trend_start + timedelta(days=offset)).isoformat(),
+            "day": (trend_start + timedelta(days=offset)).strftime("%b %d"),
+            "count": int(trend_start + timedelta(days=offset) in present_dates),
+        }
+        for offset in range((range_end - trend_start).days + 1)
+    ]
+    return {
+        "today": today.isoformat(),
+        "timezone": policy.timezone,
+        "range_start": range_start.isoformat(),
+        "range_end": range_end.isoformat(),
+        "attendance_days": len(present_dates),
+        "expected_workdays": len(completed_dates),
+        "absent_days": sum(day not in present_dates for day in completed_dates),
+        "full_days": full_days,
+        "half_days": half_days,
+        "incomplete_days": incomplete_days,
+        "late_days": late_days,
+        "worked_hours": round(worked_minutes / 60, 2),
+        "attendance_percentage": round(attendance_units * 100 / len(completed_dates), 1)
+        if completed_dates else 0,
+        "trend": trend,
+        "records": records,
+    }
+
+
+@router.get("/export.xlsx")
+@router.get("/export")
+def export_attendance(
+    export_format: str = Query(default="xlsx", alias="format", pattern="^(xlsx|csv|pdf)$"),
+    start_date: date | None = None,
+    end_date: date | None = None,
+    user: User = Depends(require_manager),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    if start_date and end_date and end_date < start_date:
+        raise HTTPException(status_code=422, detail="end_date must not precede start_date")
+    policy = _policy_for_organization(db, user.organization_id)
+    query = (
+        select(AttendanceRecord, User.full_name, User.email, Site.name)
+        .join(User, AttendanceRecord.user_id == User.id)
+        .join(Site, AttendanceRecord.site_id == Site.id)
+        .where(AttendanceRecord.organization_id == user.organization_id)
+    )
+    if start_date:
+        query = query.where(AttendanceRecord.work_date >= start_date.isoformat())
+    if end_date:
+        query = query.where(AttendanceRecord.work_date <= end_date.isoformat())
+    query = query.order_by(AttendanceRecord.checked_in_at.desc()).limit(10_000)
+    if user.role == "manager":
+        department_ids = managed_department_ids(db, user)
+        query = query.where(User.department_id.in_(department_ids)) if department_ids else query.where(False)
+    data = [
+        {
+            "Name": name,
+            "Email": email,
+            "Site": site_name,
+            "Date": record.work_date,
+            "Checked in": _as_organization_utc(record.checked_in_at, policy)
+            .astimezone(ZoneInfo(policy.timezone))
+            .isoformat(),
+            "Checked out": (
+                _as_organization_utc(record.checked_out_at, policy)
+                .astimezone(ZoneInfo(policy.timezone))
+                .isoformat()
+                if record.checked_out_at
+                else ""
+            ),
+            **attendance_metrics(record, policy),
+            "Face verified": record.face_verified,
+            "Check-in location verified": record.location_verified,
+            "Check-in distance (m)": record.check_in_distance_meters,
+            "Check-out location verified": record.check_out_location_verified,
+            "Check-out distance (m)": record.check_out_distance_meters,
+        }
+        for record, name, email, site_name in db.execute(query)
+    ]
+    columns = list(data[0]) if data else [
+        "Name", "Email", "Site", "Date", "Checked in", "Checked out",
+        "day_status", "late_minutes", "early_departure_minutes",
+        "worked_minutes", "worked_hours", "Face verified",
+        "Check-in location verified", "Check-in distance (m)",
+        "Check-out location verified", "Check-out distance (m)",
+    ]
+    safe_data = _spreadsheet_safe_rows(data)
+    if export_format == "csv":
+        output = BytesIO()
+        output.write(pd.DataFrame(safe_data, columns=columns).to_csv(index=False).encode("utf-8-sig"))
+        output.seek(0)
+        media_type = "text/csv"
+        file_name = "attendance.csv"
+    elif export_format == "pdf":
+        dates = [date.fromisoformat(str(row["Date"])) for row in data]
+        first_day = start_date or (min(dates) if dates else organization_today(policy))
+        last_day = end_date or (max(dates) if dates else organization_today(policy))
+        output = _report_pdf("attendance", "facetrack_attendance", columns, safe_data, first_day, last_day)
+        media_type = "application/pdf"
+        file_name = "attendance.pdf"
+    else:
+        output = BytesIO()
+        pd.DataFrame(safe_data, columns=columns).to_excel(output, index=False, engine="openpyxl")
+        output.seek(0)
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        file_name = "attendance.xlsx"
+    return StreamingResponse(
+        output,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{file_name}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+def _spreadsheet_safe_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    formula_prefixes = ("=", "+", "-", "@", "\t", "\r")
+    return [
+        {
+            key: f"'{value}" if isinstance(value, str) and value.startswith(formula_prefixes) else value
+            for key, value in row.items()
+        }
+        for row in rows
+    ]
+
+
+def _report_pdf(
+    report_type: str,
+    file_name: str,
+    columns: list[str],
+    rows: list[dict[str, object]],
+    first_day: date,
+    last_day: date,
+) -> BytesIO:
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import LongTable, Paragraph, SimpleDocTemplate, Spacer, TableStyle
+
+    output = BytesIO()
+    document = SimpleDocTemplate(
+        output,
+        pagesize=landscape(A4),
+        leftMargin=10 * mm,
+        rightMargin=10 * mm,
+        topMargin=12 * mm,
+        bottomMargin=12 * mm,
+        title=file_name,
+    )
+    base_styles = getSampleStyleSheet()
+    heading_style = base_styles["Heading1"]
+    body_style = ParagraphStyle(
+        "ReportCell",
+        parent=base_styles["BodyText"],
+        fontName="Helvetica",
+        fontSize=6,
+        leading=7,
+        wordWrap="CJK",
+    )
+    header_style = ParagraphStyle(
+        "ReportHeader",
+        parent=body_style,
+        fontName="Helvetica-Bold",
+        textColor=colors.white,
+    )
+    title = report_type.replace("_", " ").title()
+    table_data = [[Paragraph(escape(str(column).replace("_", " ")), header_style) for column in columns]]
+    for row in rows:
+        table_data.append([
+            Paragraph(escape(str(row.get(column, ""))[:1000]), body_style)
+            for column in columns
+        ])
+    available_width = landscape(A4)[0] - document.leftMargin - document.rightMargin
+    table = LongTable(
+        table_data,
+        colWidths=[available_width / max(len(columns), 1)] * len(columns),
+        repeatRows=1,
+        splitByRow=True,
+    )
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#167f74")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f2f7f6")]),
+        ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#dce6e4")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story = [
+        Paragraph(f"FaceTrack AI — {escape(title)} report", heading_style),
+        Paragraph(f"Period: {first_day.isoformat()} to {last_day.isoformat()} · Rows: {len(rows)}", body_style),
+        Spacer(1, 5 * mm),
+        table,
+    ]
+    document.build(story)
+    output.seek(0)
+    return output
+
+
+@router.get("/my-export")
+def export_my_attendance(
+    export_format: str = Query(default="xlsx", alias="format", pattern="^(xlsx|csv|pdf)$"),
+    start_date: date | None = None,
+    end_date: date | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    policy = _policy_for_organization(db, user.organization_id)
+    today = organization_today(policy)
+    last_day = end_date or today
+    first_day = start_date or (last_day - timedelta(days=29))
+    if first_day > last_day:
+        raise HTTPException(status_code=422, detail="start_date must not be after end_date")
+    if last_day > today:
+        raise HTTPException(status_code=422, detail="Future attendance dates are not available")
+    if (last_day - first_day).days > 365:
+        raise HTTPException(status_code=422, detail="Export date range cannot exceed 366 days")
+
+    rows = db.execute(
+        select(AttendanceRecord, Site.name)
+        .join(Site, Site.id == AttendanceRecord.site_id)
+        .where(
+            AttendanceRecord.organization_id == user.organization_id,
+            AttendanceRecord.user_id == user.id,
+            AttendanceRecord.work_date >= first_day.isoformat(),
+            AttendanceRecord.work_date <= last_day.isoformat(),
+        )
+        .order_by(AttendanceRecord.work_date, AttendanceRecord.id)
+    )
+    columns = [
+        "work_date", "checked_in_at", "checked_out_at", "site", "day_status",
+        "late_minutes", "early_departure_minutes", "worked_minutes",
+        "face_verified", "location_verified", "check_out_location_verified",
+    ]
+    zone = ZoneInfo(policy.timezone)
+    report_rows: list[dict[str, object]] = []
+    for record, site_name in rows:
+        report_rows.append({
+            "work_date": record.work_date,
+            "checked_in_at": _as_organization_utc(record.checked_in_at, policy).astimezone(zone).isoformat(),
+            "checked_out_at": (
+                _as_organization_utc(record.checked_out_at, policy).astimezone(zone).isoformat()
+                if record.checked_out_at else ""
+            ),
+            "site": site_name,
+            **attendance_metrics(record, policy),
+            "face_verified": record.face_verified,
+            "location_verified": record.location_verified,
+            "check_out_location_verified": record.check_out_location_verified,
+        })
+    safe_rows = _spreadsheet_safe_rows(report_rows)
+    file_name = f"facetrack_my_attendance_{first_day.isoformat()}_{last_day.isoformat()}"
+    if export_format == "csv":
+        output = BytesIO()
+        output.write(pd.DataFrame(safe_rows, columns=columns).to_csv(index=False).encode("utf-8-sig"))
+        output.seek(0)
+        media_type = "text/csv"
+        extension = "csv"
+    elif export_format == "pdf":
+        output = _report_pdf("my_attendance", file_name, columns, safe_rows, first_day, last_day)
+        media_type = "application/pdf"
+        extension = "pdf"
+    else:
+        output = BytesIO()
+        pd.DataFrame(safe_rows, columns=columns).to_excel(output, index=False, engine="openpyxl")
+        output.seek(0)
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        extension = "xlsx"
+    return StreamingResponse(
+        output,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{file_name}.{extension}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/reports")
+def export_report(
+    report_type: str = Query(
+        default="daily",
+        pattern="^(daily|weekly|monthly|employee|student|department|late|absence|working_hours|location_verification)$",
+    ),
+    export_format: str = Query(default="xlsx", alias="format", pattern="^(xlsx|csv|pdf)$"),
+    start_date: date | None = None,
+    end_date: date | None = None,
+    user_id: int | None = Query(default=None, gt=0),
+    department_id: int | None = Query(default=None, gt=0),
+    actor: User = Depends(require_manager),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    policy = _policy_for_organization(db, actor.organization_id)
+    today = organization_today(policy)
+    last_day = end_date or today
+    first_day = start_date or (last_day - timedelta(days=29))
+    if first_day > last_day:
+        raise HTTPException(status_code=422, detail="start_date must not be after end_date")
+    if last_day > today:
+        raise HTTPException(status_code=422, detail="Future report dates are not available")
+    if (last_day - first_day).days > 365:
+        raise HTTPException(status_code=422, detail="Report date range cannot exceed 366 days")
+    if report_type == "location_verification" and actor.role != "admin":
+        raise HTTPException(status_code=403, detail="Location verification reports require administrator access")
+    if department_id is not None:
+        department = db.scalar(select(Department).where(
+            Department.id == department_id,
+            Department.organization_id == actor.organization_id,
+        ))
+        if department is None:
+            raise HTTPException(status_code=404, detail="Department not found")
+        if actor.role == "manager" and department_id not in managed_department_ids(db, actor):
+            raise HTTPException(status_code=403, detail="You may report only on assigned departments")
+    if user_id is not None:
+        target = db.scalar(select(User).where(
+            User.id == user_id,
+            User.organization_id == actor.organization_id,
+        ))
+        if target is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        if actor.role == "manager" and target.department_id not in managed_department_ids(db, actor):
+            raise HTTPException(status_code=403, detail="You may report only on assigned departments")
+    recent_exports = db.scalar(
+        select(func.count(AuditLog.id)).where(
+            AuditLog.organization_id == actor.organization_id,
+            AuditLog.actor_id == actor.id,
+            AuditLog.action == "attendance_report.exported",
+            AuditLog.created_at >= utcnow() - timedelta(minutes=5),
+        )
+    ) or 0
+    if recent_exports >= 20:
+        raise HTTPException(status_code=429, detail="Report export limit reached; try again in a few minutes")
+    try:
+        rows, columns = build_report(
+            db,
+            actor,
+            policy,
+            report_type,
+            first_day,
+            last_day,
+            user_id,
+            department_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ReportTooLargeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    file_name = f"facetrack_{report_type}_{first_day.isoformat()}_{last_day.isoformat()}"
+    if export_format == "csv":
+        content = pd.DataFrame(
+            _spreadsheet_safe_rows(rows),
+            columns=columns,
+        ).to_csv(index=False).encode("utf-8-sig")
+        media_type = "text/csv; charset=utf-8"
+        file_name += ".csv"
+        output = BytesIO(content)
+    elif export_format == "xlsx":
+        output = BytesIO()
+        pd.DataFrame(_spreadsheet_safe_rows(rows), columns=columns).to_excel(
+            output,
+            index=False,
+            engine="openpyxl",
+        )
+        output.seek(0)
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        file_name += ".xlsx"
+    else:
+        output = _report_pdf(report_type, file_name, columns, rows, first_day, last_day)
+        media_type = "application/pdf"
+        file_name += ".pdf"
+    db.add(AuditLog(
+        organization_id=actor.organization_id,
+        actor_id=actor.id,
+        action="attendance_report.exported",
+        target_type="attendance_report",
+        target_id=report_type,
+        details=f"format={export_format}; range={first_day.isoformat()}..{last_day.isoformat()}",
+    ))
+    db.commit()
+    return StreamingResponse(
+        output,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{file_name}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

@@ -1,0 +1,28 @@
+Metadata-Version: 2.4
+Name: facetrack-ai-api
+Version: 0.1.0
+Summary: Face and location verified attendance API
+Requires-Python: <3.13,>=3.11
+Requires-Dist: fastapi<1.0,>=0.115
+Requires-Dist: uvicorn[standard]<1.0,>=0.30
+Requires-Dist: sqlalchemy<3.0,>=2.0
+Requires-Dist: alembic<2.0,>=1.13
+Requires-Dist: pymysql<2.0,>=1.1
+Requires-Dist: pydantic-settings<3.0,>=2.4
+Requires-Dist: email-validator<3.0,>=2.2
+Requires-Dist: python-multipart<1.0,>=0.0.9
+Requires-Dist: python-jose[cryptography]<4.0,>=3.3
+Requires-Dist: bcrypt<5.0,>=4.2
+Requires-Dist: cryptography<46,>=43
+Requires-Dist: numpy<2.0,>=1.26
+Requires-Dist: opencv-contrib-python<5.0,>=4.10
+Requires-Dist: tzdata<2027,>=2024.1
+Requires-Dist: deepface<0.1,>=0.0.105
+Requires-Dist: retina-face<0.1,>=0.0.19
+Requires-Dist: mediapipe<0.10.22,>=0.10.14
+Requires-Dist: celery[redis]<6.0,>=5.4
+Requires-Dist: pandas<3.0,>=2.2
+Requires-Dist: openpyxl<4.0,>=3.1
+Provides-Extra: dev
+Requires-Dist: pytest<9.0,>=8.3; extra == "dev"
+Requires-Dist: httpx<1.0,>=0.27; extra == "dev"
