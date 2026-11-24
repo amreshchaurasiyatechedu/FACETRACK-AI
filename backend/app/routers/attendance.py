@@ -1,9 +1,18 @@
+import asyncio
+import base64
+import hashlib
+import hmac
 import json
+import logging
+import math
 import secrets
+import time
 from datetime import date, datetime, timedelta, timezone
 from html import escape
 from io import BytesIO
 from math import isfinite
+from collections.abc import Callable
+from typing import Any, Literal, TypeVar
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -30,11 +39,17 @@ from app.models import (
     LocationVerification,
     Organization,
     RecognitionAttempt,
+    Role,
     Site,
     User,
     utcnow,
 )
-from app.schemas import AttendanceResponse, CorrectionCreate, CorrectionReview
+from app.schemas import (
+    AttendanceResponse,
+    CorrectionCreate,
+    CorrectionReview,
+    ManualAttendanceExceptionCreate,
+)
 from app.services.attendance import attendance_metrics, is_working_day, organization_today
 from app.services.face import (
     FaceSpoofDetectedError,
@@ -52,28 +67,281 @@ from app.services.reports import (
 )
 
 router = APIRouter(prefix="/attendance", tags=["attendance"])
+logger = logging.getLogger(__name__)
+
+_FACE_PROOF_AUDIENCE = "facetrack-attendance"
+_FACE_PROOF_LIFETIME = timedelta(seconds=90)
+_FaceResult = TypeVar("_FaceResult")
+
+
+class FaceProcessingTimeoutError(Exception):
+    def __init__(self, operation: str) -> None:
+        self.operation = operation
+        super().__init__(f"Face processing timed out during {operation}")
+
+
+async def _run_face_processing(
+    function: Callable[..., _FaceResult],
+    *args: Any,
+    deadline: float,
+    operation: str,
+    **kwargs: Any,
+) -> _FaceResult:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise FaceProcessingTimeoutError(operation)
+    try:
+        return await asyncio.wait_for(
+            run_in_threadpool(function, *args, **kwargs),
+            timeout=remaining,
+        )
+    except asyncio.TimeoutError as exc:
+        raise FaceProcessingTimeoutError(operation) from exc
+
+
+def _face_error_detail(
+    code: str,
+    message: str,
+    diagnostics: dict[str, int | float | bool | str | None] | None = None,
+) -> dict[str, object]:
+    detail: dict[str, object] = {"code": code, "message": message}
+    if diagnostics and settings.environment.lower() != "production":
+        detail["diagnostics"] = diagnostics
+    return detail
+
+
+def _face_error_status(code: str, default: int = 422) -> int:
+    if code in {"FACE_MODEL_UNAVAILABLE", "LIVENESS_MODEL_UNAVAILABLE"}:
+        return 503
+    return default
+
+
+def _face_proof_key() -> bytes:
+    return hashlib.sha256(settings.secret_key.encode("utf-8") + b":attendance-face-proof").digest()
+
+
+def _encode_face_proof(claims: dict[str, object]) -> str:
+    payload = base64.urlsafe_b64encode(
+        json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).rstrip(b"=")
+    signature = hmac.new(_face_proof_key(), payload, hashlib.sha256).digest()
+    encoded_signature = base64.urlsafe_b64encode(signature).rstrip(b"=")
+    return f"{payload.decode('ascii')}.{encoded_signature.decode('ascii')}"
+
+
+def _decode_face_proof(token: str) -> dict[str, object]:
+    try:
+        encoded_payload, encoded_signature = token.split(".", 1)
+        payload = encoded_payload.encode("ascii")
+        signature = base64.urlsafe_b64decode(
+            encoded_signature + "=" * (-len(encoded_signature) % 4)
+        )
+        expected = hmac.new(_face_proof_key(), payload, hashlib.sha256).digest()
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError("invalid signature")
+        decoded = base64.urlsafe_b64decode(payload + b"=" * (-len(payload) % 4))
+        claims = json.loads(decoded)
+    except (UnicodeEncodeError, ValueError, json.JSONDecodeError, TypeError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "FACE_VERIFICATION_TOKEN_INVALID",
+                "Face verification has expired or is invalid. Verify your face again.",
+            ),
+        ) from exc
+    if not isinstance(claims, dict):
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "FACE_VERIFICATION_TOKEN_INVALID",
+                "Face verification has expired or is invalid. Verify your face again.",
+            ),
+        )
+    return claims
+
+
+def _load_challenge_actions(
+    db: Session,
+    user_id: int,
+    challenge_id: str,
+    *,
+    lock: bool = False,
+) -> tuple[LivenessChallenge, list[str]]:
+    query = select(LivenessChallenge).where(LivenessChallenge.id == challenge_id)
+    if lock:
+        query = query.with_for_update()
+    challenge = db.scalar(query)
+    now = utcnow()
+    expires_at = challenge.expires_at if challenge else now
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if (
+        challenge is None
+        or challenge.user_id != user_id
+        or challenge.used_at is not None
+        or expires_at <= now
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "LIVENESS_CHALLENGE_INVALID",
+                "Liveness challenge is invalid, expired, or already used.",
+            ),
+        )
+    try:
+        actions = json.loads(challenge.actions_json)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "LIVENESS_CHALLENGE_INVALID",
+                "Liveness challenge is malformed.",
+            ),
+        ) from exc
+    if (
+        not isinstance(actions, list)
+        or len(actions) != 2
+        or any(not isinstance(action, str) for action in actions)
+        or set(actions) != {"blink", "turn_head"}
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "LIVENESS_CHALLENGE_INVALID",
+                "Liveness challenge is malformed.",
+            ),
+        )
+    return challenge, actions
+
+
+def _issue_face_proof(
+    user_id: int,
+    operation: Literal["check_in", "check_out"],
+    challenge: LivenessChallenge,
+    distance: float,
+    face_embedding: bytes,
+) -> str:
+    now = utcnow()
+    challenge_expires_at = challenge.expires_at
+    if challenge_expires_at.tzinfo is None:
+        challenge_expires_at = challenge_expires_at.replace(tzinfo=timezone.utc)
+    expires_at = min(now + _FACE_PROOF_LIFETIME, challenge_expires_at)
+    expires_timestamp = int(expires_at.timestamp())
+    if expires_timestamp <= int(now.timestamp()):
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "LIVENESS_CHALLENGE_INVALID",
+                "Liveness challenge expired. Start a new verification.",
+            ),
+        )
+    return _encode_face_proof(
+        {
+            "aud": _FACE_PROOF_AUDIENCE,
+            "sub": user_id,
+            "challenge_id": challenge.id,
+            "operation": operation,
+            "face_distance": distance,
+            "profile_fingerprint": hashlib.sha256(face_embedding).hexdigest(),
+            "exp": expires_timestamp,
+        }
+    )
+
+
+def _consume_face_proof(
+    db: Session,
+    user: User,
+    operation: Literal["check_in", "check_out"],
+    token: str,
+) -> float:
+    claims = _decode_face_proof(token)
+    expires_at = claims.get("exp")
+    distance = claims.get("face_distance")
+    challenge_id = claims.get("challenge_id")
+    if (
+        claims.get("aud") != _FACE_PROOF_AUDIENCE
+        or type(claims.get("sub")) is not int
+        or claims["sub"] != user.id
+        or claims.get("operation") != operation
+        or not isinstance(user.face_embedding, bytes)
+        or claims.get("profile_fingerprint") != hashlib.sha256(user.face_embedding).hexdigest()
+        or type(expires_at) is not int
+        or expires_at <= int(utcnow().timestamp())
+        or not isinstance(challenge_id, str)
+        or not isinstance(distance, (int, float))
+        or isinstance(distance, bool)
+        or not math.isfinite(distance)
+        or not 0 <= distance <= 2
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "FACE_VERIFICATION_TOKEN_INVALID",
+                "Face verification has expired or is invalid. Verify your face again.",
+            ),
+        )
+    challenge, _actions = _load_challenge_actions(
+        db,
+        user.id,
+        challenge_id,
+        lock=True,
+    )
+    challenge.used_at = utcnow()
+    db.flush()
+    return float(distance)
 
 
 async def read_image(image: UploadFile) -> bytes:
     if image.content_type not in {"image/jpeg", "image/png", "image/webp"}:
-        raise HTTPException(status_code=415, detail="Upload a JPEG, PNG, or WebP image")
+        raise HTTPException(
+            status_code=415,
+            detail=_face_error_detail(
+                "UNSUPPORTED_IMAGE_TYPE",
+                "Upload a JPEG, PNG, or WebP image.",
+            ),
+        )
     contents = await image.read(settings.max_image_bytes + 1)
     if len(contents) > settings.max_image_bytes:
-        raise HTTPException(status_code=413, detail="Image exceeds the upload limit")
+        raise HTTPException(
+            status_code=413,
+            detail=_face_error_detail("IMAGE_TOO_LARGE", "The image exceeds the upload limit."),
+        )
+    logger.debug(
+        "face_frame_received content_type=%s size_bytes=%d",
+        image.content_type,
+        len(contents),
+    )
     return contents
 
 
 async def read_challenge_frames(frames: list[UploadFile]) -> list[bytes]:
     if not 8 <= len(frames) <= 32:
-        raise HTTPException(status_code=422, detail="Capture 8 to 32 frames during the liveness challenge")
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "LIVENESS_CAPTURE_INCOMPLETE",
+                "Capture 8 to 32 frames during the liveness challenge.",
+            ),
+        )
     captured: list[bytes] = []
     total_bytes = 0
     for frame in frames:
         content = await read_image(frame)
         total_bytes += len(content)
         if total_bytes > settings.max_liveness_upload_bytes:
-            raise HTTPException(status_code=413, detail="Liveness capture exceeds the total upload limit")
+            raise HTTPException(
+                status_code=413,
+                detail=_face_error_detail(
+                    "LIVENESS_CAPTURE_TOO_LARGE",
+                    "The liveness capture exceeds the total upload limit.",
+                ),
+            )
         captured.append(content)
+    logger.info(
+        "liveness_frames_received count=%d total_size_bytes=%d",
+        len(captured),
+        total_bytes,
+    )
     return captured
 
 
@@ -99,15 +367,42 @@ def _check_site_location(
     if not policy.require_location:
         return False, None, None, None, None
     if latitude is None or longitude is None or accuracy_meters is None:
-        raise HTTPException(status_code=422, detail="Location coordinates and accuracy are required")
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "GPS_LOCATION_REQUIRED",
+                "Location coordinates and accuracy are required.",
+            ),
+        )
     if not all(isfinite(value) for value in (latitude, longitude, accuracy_meters)):
-        raise HTTPException(status_code=422, detail="Location coordinates and accuracy must be finite numbers")
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "GPS_COORDINATES_INVALID",
+                "Location coordinates and accuracy must be finite numbers.",
+            ),
+        )
     max_accuracy = min(policy.max_gps_accuracy_meters, settings.max_gps_accuracy_meters)
     if accuracy_meters > max_accuracy:
-        raise HTTPException(status_code=422, detail=f"GPS accuracy must be within {max_accuracy:.0f} meters")
+        logger.warning("location_verification_failed code=GPS_ACCURACY_INSUFFICIENT")
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "GPS_ACCURACY_INSUFFICIENT",
+                f"GPS accuracy must be within {max_accuracy:.0f} meters.",
+            ),
+        )
     distance = distance_meters(latitude, longitude, site.latitude, site.longitude)
     if distance > site.radius_meters:
-        raise HTTPException(status_code=403, detail=f"Outside the authorized geofence ({distance:.0f} m away)")
+        logger.warning("location_verification_failed code=OUTSIDE_GEOFENCE")
+        raise HTTPException(
+            status_code=403,
+            detail=_face_error_detail(
+                "OUTSIDE_GEOFENCE",
+                f"Outside the authorized geofence ({distance:.0f} m away).",
+            ),
+        )
+    logger.info("location_verification_passed")
     return True, latitude, longitude, accuracy_meters, distance
 
 
@@ -120,6 +415,20 @@ def _attendance_payload(
     payload.update(attendance_metrics(record, policy))
     payload.update(related)
     return payload
+
+
+def _assert_site_access(user: User, site: Site, db: Session) -> None:
+    if site.department_ids and user.role != Role.ADMIN.value:
+        eligible_departments = (
+            set(managed_department_ids(db, user))
+            if user.role == Role.MANAGER.value
+            else ({user.department_id} if user.department_id is not None else set())
+        )
+        if not eligible_departments.intersection(site.department_ids):
+            raise HTTPException(
+                status_code=403,
+                detail="This attendance location is not assigned to your department",
+            )
 
 
 def _policy_for_organization(db: Session, organization_id: int) -> AttendancePolicy:
@@ -158,39 +467,145 @@ async def _verify_live_face(
     challenge_id: str | None,
     frames: list[UploadFile] | None,
     db: Session,
-    operation: str,
+    operation: Literal["check_in", "check_out"],
+    face_verification_token: str | None = None,
 ) -> float | None:
     if not policy.require_face:
         return None
     if user.face_embedding is None or user.face_consent_at is None:
-        raise HTTPException(status_code=409, detail="Enroll your face with consent before attendance")
-    if challenge_id is None or frames is None:
-        raise HTTPException(status_code=422, detail="A live liveness challenge is required")
-    try:
-        actions = _consume_challenge(db, user.id, challenge_id)
-        frame_bytes = await read_challenge_frames(frames)
-        await run_in_threadpool(verify_liveness_challenge, frame_bytes, actions)
-        distance = await run_in_threadpool(
-            compare_encrypted_embedding, frame_bytes[-1], user.face_embedding
+        raise HTTPException(
+            status_code=409,
+            detail=_face_error_detail(
+                "FACE_PROFILE_REQUIRED",
+                "Enroll your face with consent before attendance.",
+            ),
         )
+    if face_verification_token is None and (challenge_id is None or frames is None):
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "LIVENESS_CHALLENGE_REQUIRED",
+                "A live liveness challenge is required.",
+            ),
+        )
+    liveness_diagnostics: dict[str, int | float | bool | str | None] = {}
+    processing_started = time.perf_counter()
+    processing_deadline = time.monotonic() + settings.face_processing_timeout_seconds
+    try:
+        if face_verification_token is not None:
+            if operation not in {"check_in", "check_out"}:
+                raise HTTPException(
+                    status_code=422,
+                    detail=_face_error_detail(
+                        "FACE_VERIFICATION_TOKEN_INVALID",
+                        "Face verification is not valid for this attendance action.",
+                    ),
+                )
+            distance = _consume_face_proof(
+                db,
+                user,
+                operation,
+                face_verification_token,
+            )
+        else:
+            if challenge_id is None or frames is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=_face_error_detail(
+                        "LIVENESS_CHALLENGE_REQUIRED",
+                        "A live liveness challenge is required.",
+                    ),
+                )
+            actions = _consume_challenge(db, user.id, challenge_id)
+            frame_bytes = await read_challenge_frames(frames)
+            verification_frame = await _run_face_processing(
+                verify_liveness_challenge,
+                frame_bytes,
+                actions,
+                deadline=processing_deadline,
+                operation="liveness",
+                diagnostics=liveness_diagnostics,
+            )
+            distance = await _run_face_processing(
+                compare_encrypted_embedding,
+                verification_frame,
+                user.face_embedding,
+                deadline=processing_deadline,
+                operation="identity_matching",
+                diagnostics=liveness_diagnostics,
+            )
+    except FaceProcessingTimeoutError as exc:
+        logger.warning(
+            "face_processing_timeout operation=%s phase=%s timeout_seconds=%.1f total_ms=%.1f",
+            operation,
+            exc.operation,
+            settings.face_processing_timeout_seconds,
+            (time.perf_counter() - processing_started) * 1000,
+        )
+        _recognition_attempt(db, user.id, operation, False, "processing_timeout")
+        raise HTTPException(
+            status_code=504,
+            detail=_face_error_detail(
+                "FACE_PROCESSING_TIMEOUT",
+                "Face verification took too long. No attendance was recorded; please retry.",
+            ),
+        ) from exc
     except LivenessVerificationError as exc:
+        logger.warning(
+            "face_verification_failed operation=%s liveness=%s code=%s "
+            "frames_received=%s frames_decoded=%s frames_with_face=%s frames_with_both_eyes=%s",
+            operation,
+            exc.status,
+            exc.code,
+            exc.diagnostics.get("frames_received"),
+            exc.diagnostics.get("frames_decoded"),
+            exc.diagnostics.get("frames_with_face"),
+            exc.diagnostics.get("frames_with_both_eyes"),
+        )
         _recognition_attempt(db, user.id, operation, False, f"liveness_{exc.status}")
-        status_code = 403 if exc.status == "failed" else 422
-        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        status_code = 403 if exc.status == "failed" else _face_error_status(exc.code)
+        raise HTTPException(
+            status_code=status_code,
+            detail=_face_error_detail(
+                exc.code,
+                str(exc),
+                exc.diagnostics or liveness_diagnostics,
+            ),
+        ) from exc
     except FaceSpoofDetectedError as exc:
-        _recognition_attempt(db, user.id, operation, False, "liveness_failed")
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        logger.warning("face_verification_failed operation=%s code=%s", operation, exc.code)
+        _recognition_attempt(db, user.id, operation, False, "liveness_inconclusive")
+        raise HTTPException(
+            status_code=_face_error_status(exc.code),
+            detail=_face_error_detail(exc.code, str(exc)),
+        ) from exc
     except FaceVerificationError as exc:
-        _recognition_attempt(db, user.id, operation, False, "verification_failed")
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        logger.warning("face_verification_failed operation=%s code=%s", operation, exc.code)
+        _recognition_attempt(db, user.id, operation, False, f"verification_{exc.code.lower()}")
+        raise HTTPException(
+            status_code=_face_error_status(exc.code),
+            detail=_face_error_detail(exc.code, str(exc)),
+        ) from exc
     except HTTPException:
         _recognition_attempt(db, user.id, operation, False, "challenge_rejected")
         raise
     if distance > policy.face_distance_threshold:
+        logger.warning("face_verification_failed operation=%s code=FACE_MISMATCH", operation)
         _recognition_attempt(db, user.id, operation, False, "face_mismatch")
-        raise HTTPException(status_code=403, detail="Face verification did not match the enrolled profile")
+        raise HTTPException(
+            status_code=403,
+            detail=_face_error_detail(
+                "FACE_MISMATCH",
+                "Face verification did not match the enrolled profile.",
+            ),
+        )
     db.add(RecognitionAttempt(user_id=user.id, operation=operation, success=True, reason="verified"))
     db.flush()
+    logger.info(
+        "face_identity_verified operation=%s total_ms=%.1f",
+        operation,
+        (time.perf_counter() - processing_started) * 1000,
+    )
     return distance
 
 
@@ -199,34 +614,8 @@ def _consume_challenge(
     user_id: int,
     challenge_id: str,
 ) -> list[str]:
-    challenge = db.scalar(
-        select(LivenessChallenge)
-        .where(LivenessChallenge.id == challenge_id)
-        .with_for_update()
-    )
-    now = utcnow()
-    expires_at = challenge.expires_at if challenge else now
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if (
-        challenge is None
-        or challenge.user_id != user_id
-        or challenge.used_at is not None
-        or expires_at <= now
-    ):
-        raise HTTPException(status_code=422, detail="Liveness challenge is invalid, expired, or already used")
-    try:
-        actions = json.loads(challenge.actions_json)
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise HTTPException(status_code=422, detail="Liveness challenge is malformed") from exc
-    if (
-        not isinstance(actions, list)
-        or len(actions) != 2
-        or any(not isinstance(action, str) for action in actions)
-        or set(actions) != {"blink", "turn_head"}
-    ):
-        raise HTTPException(status_code=422, detail="Liveness challenge is malformed")
-    challenge.used_at = now
+    challenge, actions = _load_challenge_actions(db, user_id, challenge_id, lock=True)
+    challenge.used_at = utcnow()
     db.commit()
     return actions
 
@@ -253,7 +642,10 @@ def create_liveness_challenge(
     )
     db.add(challenge)
     db.commit()
-    prompts = {"blink": "Blink naturally", "turn_head": "Turn your head slightly to either side, then face the camera"}
+    prompts = {
+        "blink": "Keep your eyes open, then blink naturally when prompted",
+        "turn_head": "Face forward, turn clearly to one side, then face forward again",
+    }
     return {
         "challenge_id": challenge.id,
         "actions": [{"action": action, "prompt": prompts[action]} for action in actions],
@@ -261,25 +653,200 @@ def create_liveness_challenge(
     }
 
 
-@router.post("/enroll", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/verify-face")
+async def verify_face_before_location(
+    challenge_id: str = Form(...),
+    operation: Literal["check_in", "check_out"] = Form(...),
+    frames: list[UploadFile] = File(...),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    if user.face_embedding is None or user.face_consent_at is None:
+        raise HTTPException(
+            status_code=409,
+            detail=_face_error_detail(
+                "FACE_PROFILE_REQUIRED",
+                "Enroll your face with consent before attendance.",
+            ),
+        )
+    policy = _policy_for_organization(db, user.organization_id)
+    challenge: LivenessChallenge | None = None
+    liveness_diagnostics: dict[str, int | float | bool | str | None] = {}
+    processing_started = time.perf_counter()
+    processing_deadline = time.monotonic() + settings.face_processing_timeout_seconds
+    try:
+        challenge, actions = _load_challenge_actions(db, user.id, challenge_id)
+        frame_bytes = await read_challenge_frames(frames)
+        logger.info(
+            "face_preflight_received operation=%s frame_count=%d",
+            operation,
+            len(frame_bytes),
+        )
+        verification_frame = await _run_face_processing(
+            verify_liveness_challenge,
+            frame_bytes,
+            actions,
+            deadline=processing_deadline,
+            operation="liveness",
+            diagnostics=liveness_diagnostics,
+        )
+        distance = await _run_face_processing(
+            compare_encrypted_embedding,
+            verification_frame,
+            user.face_embedding,
+            deadline=processing_deadline,
+            operation="identity_matching",
+            diagnostics=liveness_diagnostics,
+        )
+    except FaceProcessingTimeoutError as exc:
+        logger.warning(
+            "face_processing_timeout operation=%s phase=%s timeout_seconds=%.1f total_ms=%.1f",
+            operation,
+            exc.operation,
+            settings.face_processing_timeout_seconds,
+            (time.perf_counter() - processing_started) * 1000,
+        )
+        _recognition_attempt(db, user.id, operation, False, "processing_timeout")
+        raise HTTPException(
+            status_code=504,
+            detail=_face_error_detail(
+                "FACE_PROCESSING_TIMEOUT",
+                "Face verification took too long. No attendance was recorded; please retry.",
+            ),
+        ) from exc
+    except LivenessVerificationError as exc:
+        logger.warning(
+            "face_preflight_failed operation=%s result=%s code=%s "
+            "frames_received=%s frames_decoded=%s frames_with_face=%s frames_with_both_eyes=%s",
+            operation,
+            exc.status,
+            exc.code,
+            exc.diagnostics.get("frames_received"),
+            exc.diagnostics.get("frames_decoded"),
+            exc.diagnostics.get("frames_with_face"),
+            exc.diagnostics.get("frames_with_both_eyes"),
+        )
+        _recognition_attempt(db, user.id, operation, False, f"liveness_{exc.status}")
+        status_code = 403 if exc.status == "failed" else _face_error_status(exc.code)
+        raise HTTPException(
+            status_code=status_code,
+            detail=_face_error_detail(
+                exc.code,
+                str(exc),
+                exc.diagnostics or liveness_diagnostics,
+            ),
+        ) from exc
+    except FaceSpoofDetectedError as exc:
+        logger.warning("face_preflight_failed operation=%s code=%s", operation, exc.code)
+        _recognition_attempt(db, user.id, operation, False, "liveness_inconclusive")
+        raise HTTPException(
+            status_code=_face_error_status(exc.code),
+            detail=_face_error_detail(exc.code, str(exc)),
+        ) from exc
+    except FaceVerificationError as exc:
+        logger.warning("face_preflight_failed operation=%s code=%s", operation, exc.code)
+        _recognition_attempt(
+            db,
+            user.id,
+            operation,
+            False,
+            f"verification_{exc.code.lower()}",
+        )
+        raise HTTPException(
+            status_code=_face_error_status(exc.code),
+            detail=_face_error_detail(exc.code, str(exc)),
+        ) from exc
+    except HTTPException as exc:
+        logger.warning(
+            "face_preflight_rejected operation=%s status=%d",
+            operation,
+            exc.status_code,
+        )
+        _recognition_attempt(db, user.id, operation, False, "challenge_rejected")
+        raise
+
+    if distance > policy.face_distance_threshold:
+        logger.warning("face_preflight_failed operation=%s code=FACE_MISMATCH", operation)
+        _recognition_attempt(db, user.id, operation, False, "face_mismatch")
+        raise HTTPException(
+            status_code=403,
+            detail=_face_error_detail(
+                "FACE_MISMATCH",
+                "Face verification did not match the enrolled profile.",
+            ),
+        )
+    if challenge is None:
+        raise RuntimeError("Validated liveness challenge was not loaded")
+    token = _issue_face_proof(
+        user.id,
+        operation,
+        challenge,
+        distance,
+        user.face_embedding,
+    )
+    logger.info("face_preflight_passed operation=%s", operation)
+    response: dict[str, object] = {
+        "face_verified": True,
+        "liveness_verified": True,
+        "verification_token": token,
+    }
+    if settings.environment.lower() != "production":
+        response["diagnostics"] = liveness_diagnostics
+    logger.info(
+        "face_preflight_passed operation=%s total_ms=%.1f",
+        operation,
+        (time.perf_counter() - processing_started) * 1000,
+    )
+    return response
+
+
+@router.post("/enroll")
 async def enroll_face(
     challenge_id: str = Form(...),
     consent: bool = Form(...),
     frames: list[UploadFile] = File(...),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
-) -> None:
+) -> dict[str, object]:
     if not consent:
         _recognition_attempt(db, user.id, "enrollment", False, "consent_missing")
-        raise HTTPException(status_code=422, detail="Explicit biometric consent is required")
+        raise HTTPException(
+            status_code=422,
+            detail=_face_error_detail(
+                "BIOMETRIC_CONSENT_REQUIRED",
+                "Explicit biometric consent is required.",
+            ),
+        )
     if user.face_embedding is not None:
         _recognition_attempt(db, user.id, "enrollment", False, "already_enrolled")
-        raise HTTPException(status_code=409, detail="Delete your existing face profile before enrolling again")
+        raise HTTPException(
+            status_code=409,
+            detail=_face_error_detail(
+                "FACE_PROFILE_EXISTS",
+                "Delete your existing face profile before enrolling again.",
+            ),
+        )
+    liveness_diagnostics: dict[str, int | float | bool | str | None] = {}
+    processing_started = time.perf_counter()
+    processing_deadline = time.monotonic() + settings.face_processing_timeout_seconds
     try:
         actions = _consume_challenge(db, user.id, challenge_id)
         frame_bytes = await read_challenge_frames(frames)
-        await run_in_threadpool(verify_liveness_challenge, frame_bytes, actions)
-        embedding = await run_in_threadpool(create_encrypted_embedding, frame_bytes[-1])
+        verification_frame = await _run_face_processing(
+            verify_liveness_challenge,
+            frame_bytes,
+            actions,
+            deadline=processing_deadline,
+            operation="liveness",
+            diagnostics=liveness_diagnostics,
+        )
+        embedding = await _run_face_processing(
+            create_encrypted_embedding,
+            verification_frame,
+            deadline=processing_deadline,
+            operation="embedding_creation",
+            diagnostics=liveness_diagnostics,
+        )
         db.execute(
             select(Organization.id)
             .where(Organization.id == user.organization_id)
@@ -295,28 +862,87 @@ async def enroll_face(
             )
         )
         for existing in existing_profiles:
-            if existing and await run_in_threadpool(
-                encrypted_embedding_distance, embedding, existing
+            if existing and await _run_face_processing(
+                encrypted_embedding_distance,
+                embedding,
+                existing,
+                deadline=processing_deadline,
+                operation="duplicate_profile_check",
             ) <= settings.face_distance_threshold:
-                raise HTTPException(status_code=409, detail="This face profile is already enrolled to another account")
+                raise HTTPException(
+                    status_code=409,
+                    detail=_face_error_detail(
+                        "FACE_PROFILE_ALREADY_IN_USE",
+                        "This face profile is already enrolled to another account.",
+                    ),
+                )
         user.face_embedding = embedding
         user.face_consent_at = utcnow()
         db.add(RecognitionAttempt(user_id=user.id, operation="enrollment", success=True, reason="verified"))
         db.commit()
+        logger.info(
+            "face_profile_enrollment_saved total_ms=%.1f",
+            (time.perf_counter() - processing_started) * 1000,
+        )
+    except FaceProcessingTimeoutError as exc:
+        logger.warning(
+            "face_processing_timeout operation=enrollment phase=%s timeout_seconds=%.1f total_ms=%.1f",
+            exc.operation,
+            settings.face_processing_timeout_seconds,
+            (time.perf_counter() - processing_started) * 1000,
+        )
+        _recognition_attempt(db, user.id, "enrollment", False, "processing_timeout")
+        raise HTTPException(
+            status_code=504,
+            detail=_face_error_detail(
+                "FACE_PROCESSING_TIMEOUT",
+                "Face enrollment took too long. No face profile was saved; please retry.",
+            ),
+        ) from exc
     except LivenessVerificationError as exc:
+        logger.warning(
+            "face_enrollment_failed liveness=%s code=%s "
+            "frames_received=%s frames_decoded=%s frames_with_face=%s frames_with_both_eyes=%s",
+            exc.status,
+            exc.code,
+            exc.diagnostics.get("frames_received"),
+            exc.diagnostics.get("frames_decoded"),
+            exc.diagnostics.get("frames_with_face"),
+            exc.diagnostics.get("frames_with_both_eyes"),
+        )
         _recognition_attempt(db, user.id, "enrollment", False, f"liveness_{exc.status}")
-        status_code = 403 if exc.status == "failed" else 422
-        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        status_code = 403 if exc.status == "failed" else _face_error_status(exc.code)
+        raise HTTPException(
+            status_code=status_code,
+            detail=_face_error_detail(
+                exc.code,
+                str(exc),
+                exc.diagnostics or liveness_diagnostics,
+            ),
+        ) from exc
     except FaceSpoofDetectedError as exc:
-        _recognition_attempt(db, user.id, "enrollment", False, "liveness_failed")
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        logger.warning("face_enrollment_failed code=%s", exc.code)
+        _recognition_attempt(db, user.id, "enrollment", False, "liveness_inconclusive")
+        raise HTTPException(
+            status_code=_face_error_status(exc.code),
+            detail=_face_error_detail(exc.code, str(exc)),
+        ) from exc
     except FaceVerificationError as exc:
-        _recognition_attempt(db, user.id, "enrollment", False, "verification_failed")
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        logger.warning("face_enrollment_failed code=%s", exc.code)
+        _recognition_attempt(db, user.id, "enrollment", False, f"verification_{exc.code.lower()}")
+        raise HTTPException(
+            status_code=_face_error_status(exc.code),
+            detail=_face_error_detail(exc.code, str(exc)),
+        ) from exc
     except HTTPException as exc:
+        logger.warning("face_enrollment_rejected status=%d", exc.status_code)
         reason = "duplicate_profile" if exc.status_code == 409 else "challenge_rejected"
         _recognition_attempt(db, user.id, "enrollment", False, reason)
         raise
+    response: dict[str, object] = {"face_enrolled": True}
+    if settings.environment.lower() != "production":
+        response["diagnostics"] = liveness_diagnostics
+    return response
 
 
 @router.delete("/face-profile", status_code=status.HTTP_204_NO_CONTENT)
@@ -337,6 +963,7 @@ async def check_in(
     accuracy_meters: float | None = Form(default=None, gt=0),
     challenge_id: str | None = Form(default=None),
     frames: list[UploadFile] | None = File(default=None),
+    face_verification_token: str | None = Form(default=None),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> AttendanceRecord:
@@ -348,20 +975,19 @@ async def check_in(
     )
     if site is None:
         raise HTTPException(status_code=404, detail="Active attendance site not found")
-    if site.department_ids and user.role != "admin":
-        eligible_departments = (
-            set(managed_department_ids(db, user))
-            if user.role == "manager"
-            else ({user.department_id} if user.department_id is not None else set())
-        )
-        if not eligible_departments.intersection(site.department_ids):
-            raise HTTPException(status_code=403, detail="This attendance location is not assigned to your department")
+    _assert_site_access(user, site, db)
 
+    face_distance = await _verify_live_face(
+        user,
+        policy,
+        challenge_id,
+        frames,
+        db,
+        "check_in",
+        face_verification_token,
+    )
     location_verified, latitude, longitude, accuracy_meters, distance = _check_site_location(
         policy, site, latitude, longitude, accuracy_meters
-    )
-    face_distance = await _verify_live_face(
-        user, policy, challenge_id, frames, db, "check_in"
     )
     face_verified = face_distance is not None
 
@@ -403,6 +1029,7 @@ async def check_in(
         db.rollback()
         raise HTTPException(status_code=409, detail="Attendance has already been recorded today") from exc
     db.refresh(record)
+    logger.info("attendance_record_saved operation=check_in")
     return _attendance_payload(record, policy)
 
 
@@ -413,6 +1040,7 @@ async def check_out(
     accuracy_meters: float | None = Form(default=None, gt=0),
     challenge_id: str | None = Form(default=None),
     frames: list[UploadFile] | None = File(default=None),
+    face_verification_token: str | None = Form(default=None),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> AttendanceRecord:
@@ -431,11 +1059,17 @@ async def check_out(
     site = db.get(Site, record.site_id)
     if site is None or not site.is_active:
         raise HTTPException(status_code=409, detail="Attendance policy or check-in location is unavailable")
+    face_distance = await _verify_live_face(
+        user,
+        policy,
+        challenge_id,
+        frames,
+        db,
+        "check_out",
+        face_verification_token,
+    )
     location_verified, latitude, longitude, accuracy_meters, distance = _check_site_location(
         policy, site, latitude, longitude, accuracy_meters
-    )
-    face_distance = await _verify_live_face(
-        user, policy, challenge_id, frames, db, "check_out"
     )
     checked_out_at = utcnow()
     checked_in_at = record.checked_in_at
@@ -487,6 +1121,7 @@ async def check_out(
         db.rollback()
         raise HTTPException(status_code=409, detail="Attendance has already been checked out") from exc
     db.refresh(record)
+    logger.info("attendance_record_saved operation=check_out")
     return _attendance_payload(record, policy)
 
 
@@ -637,6 +1272,92 @@ def request_correction(
     return {"id": correction.id, "status": correction.status, "created_at": correction.created_at}
 
 
+@router.post("/manual-exceptions", status_code=status.HTTP_201_CREATED)
+def request_manual_attendance_exception(
+    payload: ManualAttendanceExceptionCreate,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    if user.role not in (Role.EMPLOYEE.value, Role.STUDENT.value):
+        raise HTTPException(
+            status_code=403,
+            detail="Only employees and students may request a manual attendance review",
+        )
+
+    policy = _policy_for_organization(db, user.organization_id)
+    if payload.requested_work_date > organization_today(policy):
+        raise HTTPException(status_code=422, detail="Manual attendance cannot be requested for a future date")
+
+    requested_check_in = _as_organization_utc(payload.requested_check_in, policy)
+    if requested_check_in.astimezone(ZoneInfo(policy.timezone)).date() != payload.requested_work_date:
+        raise HTTPException(
+            status_code=422,
+            detail="Requested check-in time must fall on the requested attendance date",
+        )
+    if requested_check_in > utcnow():
+        raise HTTPException(status_code=422, detail="Requested check-in time cannot be in the future")
+
+    site = db.scalar(
+        select(Site).where(
+            Site.id == payload.requested_site_id,
+            Site.organization_id == user.organization_id,
+            Site.is_active,
+        )
+    )
+    if site is None:
+        raise HTTPException(status_code=404, detail="Active attendance site not found")
+    _assert_site_access(user, site, db)
+
+    existing_record = db.scalar(
+        select(AttendanceRecord.id).where(
+            AttendanceRecord.user_id == user.id,
+            AttendanceRecord.organization_id == user.organization_id,
+            AttendanceRecord.work_date == payload.requested_work_date.isoformat(),
+        )
+    )
+    if existing_record is not None:
+        raise HTTPException(status_code=409, detail="Attendance is already recorded for this date")
+    existing_request = db.scalar(
+        select(AttendanceCorrectionRequest.id).where(
+            AttendanceCorrectionRequest.user_id == user.id,
+            AttendanceCorrectionRequest.request_type == "manual_exception",
+            AttendanceCorrectionRequest.requested_work_date == payload.requested_work_date,
+            AttendanceCorrectionRequest.status == "pending",
+        )
+    )
+    if existing_request is not None:
+        raise HTTPException(status_code=409, detail="A manual attendance request is already pending for this date")
+
+    request = AttendanceCorrectionRequest(
+        organization_id=user.organization_id,
+        user_id=user.id,
+        attendance_id=None,
+        request_type="manual_exception",
+        reason=payload.reason,
+        requested_check_in=requested_check_in,
+        requested_work_date=payload.requested_work_date,
+        requested_site_id=site.id,
+    )
+    db.add(request)
+    db.flush()
+    db.add(
+        AuditLog(
+            organization_id=user.organization_id,
+            actor_id=user.id,
+            action="attendance_manual_exception.submitted",
+            target_type="manual_attendance_exception",
+            target_id=str(request.id),
+        )
+    )
+    db.commit()
+    return {
+        "id": request.id,
+        "request_type": request.request_type,
+        "status": request.status,
+        "created_at": request.created_at,
+    }
+
+
 @router.get("/corrections")
 def list_corrections(
     user: User = Depends(current_user),
@@ -646,9 +1367,10 @@ def list_corrections(
         AttendanceCorrectionRequest,
         User.full_name,
         User.email,
+        Site.name,
     ).join(User, User.id == AttendanceCorrectionRequest.user_id).where(
         AttendanceCorrectionRequest.organization_id == user.organization_id
-    )
+    ).outerjoin(Site, Site.id == AttendanceCorrectionRequest.requested_site_id)
     if user.role not in ("admin", "manager"):
         query = query.where(AttendanceCorrectionRequest.user_id == user.id)
     elif user.role == "manager":
@@ -662,6 +1384,7 @@ def list_corrections(
     return [
         {
             "id": item.id,
+            "request_type": item.request_type,
             "attendance_id": item.attendance_id,
             "user_id": item.user_id,
             "full_name": full_name,
@@ -669,11 +1392,14 @@ def list_corrections(
             "reason": item.reason,
             "requested_check_in": item.requested_check_in,
             "requested_check_out": item.requested_check_out,
+            "requested_work_date": item.requested_work_date,
+            "requested_site_id": item.requested_site_id,
+            "requested_site_name": site_name,
             "status": item.status,
             "created_at": item.created_at,
             "reviewed_at": item.reviewed_at,
         }
-        for item, full_name, email in requests
+        for item, full_name, email, site_name in requests
     ]
 
 
@@ -703,10 +1429,53 @@ def review_correction(
         raise HTTPException(status_code=403, detail="You cannot review your own correction request")
 
     now = utcnow()
-    correction.status = "approved" if payload.approve else "rejected"
-    correction.reviewer_id = actor.id
-    correction.reviewed_at = now
-    if payload.approve:
+    if payload.approve and correction.request_type == "manual_exception":
+        owner = db.get(User, correction.user_id)
+        if owner is None or owner.organization_id != actor.organization_id or not owner.is_active:
+            raise HTTPException(status_code=409, detail="Attendance requester is unavailable")
+        if (
+            correction.requested_work_date is None
+            or correction.requested_check_in is None
+            or correction.requested_site_id is None
+        ):
+            raise HTTPException(status_code=409, detail="Manual attendance request is incomplete")
+        policy = _policy_for_organization(db, actor.organization_id)
+        requested_check_in = _as_organization_utc(correction.requested_check_in, policy)
+        if requested_check_in.astimezone(ZoneInfo(policy.timezone)).date() != correction.requested_work_date:
+            raise HTTPException(status_code=409, detail="Requested check-in time no longer matches the attendance date")
+        site = db.scalar(
+            select(Site).where(
+                Site.id == correction.requested_site_id,
+                Site.organization_id == actor.organization_id,
+                Site.is_active,
+            )
+        )
+        if site is None:
+            raise HTTPException(status_code=409, detail="Requested attendance site is unavailable")
+        _assert_site_access(owner, site, db)
+        existing_record = db.scalar(
+            select(AttendanceRecord.id).where(
+                AttendanceRecord.user_id == owner.id,
+                AttendanceRecord.organization_id == owner.organization_id,
+                AttendanceRecord.work_date == correction.requested_work_date.isoformat(),
+            )
+        )
+        if existing_record is not None:
+            raise HTTPException(status_code=409, detail="Attendance is already recorded for this date")
+        record = AttendanceRecord(
+            organization_id=owner.organization_id,
+            user_id=owner.id,
+            site_id=site.id,
+            work_date=correction.requested_work_date.isoformat(),
+            checked_in_at=requested_check_in,
+            record_source="manual_exception",
+            face_verified=False,
+            location_verified=False,
+        )
+        db.add(record)
+        db.flush()
+        correction.attendance_id = record.id
+    elif payload.approve:
         record = db.get(AttendanceRecord, correction.attendance_id)
         if record is None or record.user_id != correction.user_id:
             raise HTTPException(status_code=409, detail="Attendance record is unavailable")
@@ -736,17 +1505,37 @@ def review_correction(
             record.checked_in_at = requested_check_in
         if requested_check_out is not None:
             record.checked_out_at = requested_check_out
+    correction.status = "approved" if payload.approve else "rejected"
+    correction.reviewer_id = actor.id
+    correction.reviewed_at = now
     db.add(
         AuditLog(
             organization_id=actor.organization_id,
             actor_id=actor.id,
-            action=f"attendance_correction.{correction.status}",
-            target_type="attendance_correction",
+            action=(
+                f"attendance_manual_exception.{correction.status}"
+                if correction.request_type == "manual_exception"
+                else f"attendance_correction.{correction.status}"
+            ),
+            target_type=(
+                "manual_attendance_exception"
+                if correction.request_type == "manual_exception"
+                else "attendance_correction"
+            ),
             target_id=str(correction.id),
         )
     )
-    db.commit()
-    return {"id": correction.id, "status": correction.status}
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Attendance has already been recorded for this date") from exc
+    return {
+        "id": correction.id,
+        "attendance_id": correction.attendance_id,
+        "status": correction.status,
+        "request_type": correction.request_type,
+    }
 
 
 @router.get("/summary")
@@ -847,6 +1636,7 @@ def dashboard_data(
     user: User = Depends(require_manager),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
+    request_started = time.perf_counter()
     policy = _policy_for_organization(db, user.organization_id)
     today = organization_today(policy)
     range_end = end_date or today
@@ -908,7 +1698,9 @@ def dashboard_data(
     if user.role == "manager":
         department_ids = managed_department_ids(db, user)
         data_query = data_query.where(User.department_id.in_(department_ids)) if department_ids else data_query.where(False)
+    attendance_query_started = time.perf_counter()
     rows = list(db.execute(data_query.order_by(AttendanceRecord.checked_in_at.desc())))
+    attendance_query_ms = (time.perf_counter() - attendance_query_started) * 1000
     present_today_ids: set[int] = set()
     late_today = 0
     attendance_units = 0.0
@@ -1035,9 +1827,20 @@ def dashboard_data(
     pending_rows = db.execute(
         corrections_query.order_by(AttendanceCorrectionRequest.created_at.desc()).limit(10)
     )
+    pending_correction_rows = list(pending_rows.scalars())
+    pending_site_ids = {
+        correction.requested_site_id
+        for correction in pending_correction_rows
+        if correction.requested_site_id is not None
+    }
+    pending_site_names = {
+        site.id: site.name
+        for site in db.scalars(select(Site).where(Site.id.in_(pending_site_ids)))
+    } if pending_site_ids else {}
     pending_corrections = [
         {
             "id": correction.id,
+            "request_type": correction.request_type,
             "attendance_id": correction.attendance_id,
             "user_id": correction.user_id,
             "full_name": (staff_by_id.get(correction.user_id).full_name
@@ -1045,11 +1848,14 @@ def dashboard_data(
             "reason": correction.reason,
             "requested_check_in": correction.requested_check_in,
             "requested_check_out": correction.requested_check_out,
+            "requested_work_date": correction.requested_work_date,
+            "requested_site_id": correction.requested_site_id,
+            "requested_site_name": pending_site_names.get(correction.requested_site_id),
             "created_at": correction.created_at,
         }
-        for correction in pending_rows.scalars()
+        for correction in pending_correction_rows
     ]
-    return {
+    response = {
         "today": today.isoformat(),
         "timezone": policy.timezone,
         "range_start": range_start.isoformat(),
@@ -1069,6 +1875,16 @@ def dashboard_data(
         "pending_correction_count": pending_count,
         "pending_corrections": pending_corrections,
     }
+    logger.info(
+        "organization_dashboard_loaded actor_role=%s records=%d users=%d "
+        "attendance_query_ms=%.1f total_ms=%.1f",
+        user.role,
+        len(rows),
+        len(active_users),
+        attendance_query_ms,
+        (time.perf_counter() - request_started) * 1000,
+    )
+    return response
 
 
 @router.get("/my-dashboard")
@@ -1078,6 +1894,7 @@ def my_dashboard_data(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
+    request_started = time.perf_counter()
     policy = _policy_for_organization(db, user.organization_id)
     today = organization_today(policy)
     range_end = end_date or today
@@ -1120,7 +1937,9 @@ def my_dashboard_data(
         )
         .order_by(AttendanceRecord.work_date.desc(), AttendanceRecord.id.desc())
     )
+    attendance_query_started = time.perf_counter()
     rows = list(db.execute(query))
+    attendance_query_ms = (time.perf_counter() - attendance_query_started) * 1000
     records: list[dict[str, object]] = []
     present_dates: set[date] = set()
     full_days = half_days = incomplete_days = late_days = 0
@@ -1159,7 +1978,7 @@ def my_dashboard_data(
         }
         for offset in range((range_end - trend_start).days + 1)
     ]
-    return {
+    response = {
         "today": today.isoformat(),
         "timezone": policy.timezone,
         "range_start": range_start.isoformat(),
@@ -1177,6 +1996,13 @@ def my_dashboard_data(
         "trend": trend,
         "records": records,
     }
+    logger.info(
+        "personal_dashboard_loaded record_count=%d attendance_query_ms=%.1f total_ms=%.1f",
+        len(rows),
+        attendance_query_ms,
+        (time.perf_counter() - request_started) * 1000,
+    )
+    return response
 
 
 @router.get("/export.xlsx")
@@ -1222,6 +2048,7 @@ def export_attendance(
                 else ""
             ),
             **attendance_metrics(record, policy),
+            "Attendance source": record.record_source,
             "Face verified": record.face_verified,
             "Check-in location verified": record.location_verified,
             "Check-in distance (m)": record.check_in_distance_meters,
@@ -1234,6 +2061,7 @@ def export_attendance(
         "Name", "Email", "Site", "Date", "Checked in", "Checked out",
         "day_status", "late_minutes", "early_departure_minutes",
         "worked_minutes", "worked_hours", "Face verified",
+        "Attendance source",
         "Check-in location verified", "Check-in distance (m)",
         "Check-out location verified", "Check-out distance (m)",
     ]
@@ -1387,7 +2215,7 @@ def export_my_attendance(
     columns = [
         "work_date", "checked_in_at", "checked_out_at", "site", "day_status",
         "late_minutes", "early_departure_minutes", "worked_minutes",
-        "face_verified", "location_verified", "check_out_location_verified",
+        "record_source", "face_verified", "location_verified", "check_out_location_verified",
     ]
     zone = ZoneInfo(policy.timezone)
     report_rows: list[dict[str, object]] = []
@@ -1401,6 +2229,7 @@ def export_my_attendance(
             ),
             "site": site_name,
             **attendance_metrics(record, policy),
+            "record_source": record.record_source,
             "face_verified": record.face_verified,
             "location_verified": record.location_verified,
             "check_out_location_verified": record.check_out_location_verified,

@@ -2,13 +2,16 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.routers import admin, attendance, auth
+from app.services.face import initialize_face_models
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    await run_in_threadpool(initialize_face_models)
     yield
 
 

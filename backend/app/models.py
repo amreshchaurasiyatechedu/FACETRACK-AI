@@ -97,6 +97,19 @@ class User(Base):
         cascade="all, delete-orphan",
         uselist=False,
     )
+    student_profile: Mapped["StudentProfile | None"] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        uselist=False,
+        lazy="selectin",
+    )
+    student_registration_request: Mapped["StudentRegistrationRequest | None"] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        foreign_keys="StudentRegistrationRequest.user_id",
+        uselist=False,
+        lazy="selectin",
+    )
     managed_departments: Mapped[list["Department"]] = relationship(
         back_populates="manager",
         foreign_keys="Department.manager_id",
@@ -144,6 +157,39 @@ class User(Base):
     def face_consent_at(self, value: datetime | None) -> None:
         if self.face_profile is not None:
             self.face_profile.consent_at = value
+
+    @property
+    def phone_number(self) -> str | None:
+        return self.student_profile.phone_number if self.student_profile else None
+
+    @property
+    def course(self) -> str | None:
+        return self.student_profile.course if self.student_profile else None
+
+    @property
+    def class_division(self) -> str | None:
+        return self.student_profile.class_division if self.student_profile else None
+
+    @property
+    def academic_year(self) -> str | None:
+        return self.student_profile.academic_year if self.student_profile else None
+
+    @property
+    def registration_status(self) -> str:
+        if self.student_registration_request is None:
+            return "not_required"
+        return self.student_registration_request.status
+
+    @property
+    def account_status(self) -> str:
+        if self.is_active:
+            return "active"
+        if self.student_registration_request is not None:
+            if self.student_registration_request.status == "pending":
+                return "pending_approval"
+            if self.student_registration_request.status == "rejected":
+                return "rejected"
+        return "inactive"
 
 
 class FaceProfile(Base):
@@ -232,6 +278,7 @@ class RegistrationInvite(Base):
     __tablename__ = "registration_invites"
     __table_args__ = (
         Index("ix_registration_invites_org_email_expiry", "organization_id", "email", "expires_at", "used_at"),
+        Index("ix_registration_invites_org_created", "organization_id", "created_at"),
         CheckConstraint(
             "role IN ('admin', 'manager', 'employee', 'student')",
             name="ck_registration_invites_role",
@@ -256,11 +303,58 @@ class RegistrationInvite(Base):
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     organization: Mapped[Organization] = relationship(back_populates="registration_invites")
     department: Mapped[Department | None] = relationship(back_populates="registration_invites")
     role_definition: Mapped[RoleDefinition] = relationship(back_populates="registration_invites")
+
+
+class StudentProfile(Base):
+    __tablename__ = "student_profiles"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    phone_number: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    course: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    class_division: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    academic_year: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+    user: Mapped[User] = relationship(back_populates="student_profile")
+
+
+class StudentRegistrationRequest(Base):
+    __tablename__ = "student_registration_requests"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_student_registration_user"),
+        Index(
+            "ix_student_registration_org_status_submitted",
+            "organization_id",
+            "status",
+            "submitted_at",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected')",
+            name="ck_student_registration_status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reviewer_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    review_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    user: Mapped[User] = relationship(
+        back_populates="student_registration_request",
+        foreign_keys=[user_id],
+    )
+    reviewer: Mapped[User | None] = relationship(foreign_keys=[reviewer_id])
 
 
 class LivenessChallenge(Base):
@@ -306,16 +400,42 @@ class AttendanceCorrectionRequest(Base):
     __tablename__ = "attendance_correction_requests"
     __table_args__ = (
         Index("ix_correction_org_status_created", "organization_id", "status", "created_at"),
+        Index(
+            "ix_manual_exception_user_date_status",
+            "user_id",
+            "request_type",
+            "requested_work_date",
+            "status",
+        ),
         CheckConstraint("status IN ('pending', 'approved', 'rejected')", name="ck_correction_status"),
+        CheckConstraint(
+            "request_type IN ('correction', 'manual_exception')",
+            name="ck_correction_request_type",
+        ),
+        CheckConstraint(
+            "(request_type = 'correction' AND attendance_id IS NOT NULL) OR "
+            "(request_type = 'manual_exception' AND requested_work_date IS NOT NULL "
+            "AND requested_site_id IS NOT NULL AND requested_check_in IS NOT NULL)",
+            name="ck_correction_request_shape",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     organization_id: Mapped[int] = mapped_column(ForeignKey("organizations.id"), index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    attendance_id: Mapped[int] = mapped_column(ForeignKey("attendance_records.id"), index=True)
+    attendance_id: Mapped[int | None] = mapped_column(
+        ForeignKey("attendance_records.id"), index=True, nullable=True
+    )
+    request_type: Mapped[str] = mapped_column(
+        String(24), default="correction", server_default="correction"
+    )
     reason: Mapped[str] = mapped_column(String(1000))
     requested_check_in: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     requested_check_out: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    requested_work_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    requested_site_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sites.id", name="fk_correction_requested_site"), nullable=True
+    )
     status: Mapped[str] = mapped_column(String(20), default="pending")
     reviewer_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -468,6 +588,10 @@ class AttendanceRecord(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "work_date", name="uq_attendance_user_work_date"),
         Index("ix_attendance_records_org_work_date", "organization_id", "work_date"),
+        CheckConstraint(
+            "record_source IN ('standard', 'manual_exception')",
+            name="ck_attendance_record_source",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -479,6 +603,9 @@ class AttendanceRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     checked_out_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+    record_source: Mapped[str] = mapped_column(
+        String(24), default="standard", server_default="standard"
+    )
     latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     gps_accuracy_meters: Mapped[float | None] = mapped_column(Float, nullable=True)

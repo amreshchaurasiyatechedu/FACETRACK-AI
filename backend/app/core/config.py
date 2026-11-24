@@ -17,6 +17,41 @@ class Settings(BaseSettings):
     refresh_token_days: int = 30
     face_model: str = "Facenet512"
     face_distance_threshold: float = 0.30
+    face_detection_confidence_threshold: float = Field(
+        default=0.8, ge=0, le=1, allow_inf_nan=False
+    )
+    face_duplicate_iou_threshold: float = Field(
+        default=0.7, gt=0, le=1, allow_inf_nan=False
+    )
+    face_min_width_ratio: float = Field(default=0.16, gt=0, lt=1, allow_inf_nan=False)
+    face_min_height_ratio: float = Field(default=0.20, gt=0, lt=1, allow_inf_nan=False)
+    face_mesh_detection_confidence: float = Field(
+        default=0.65, ge=0, le=1, allow_inf_nan=False
+    )
+    face_mesh_tracking_confidence: float = Field(
+        default=0.65, ge=0, le=1, allow_inf_nan=False
+    )
+    face_liveness_frame_coverage: float = Field(
+        default=0.75, gt=0, le=1, allow_inf_nan=False
+    )
+    face_blink_closed_ear_ratio: float = Field(
+        default=0.72, gt=0, lt=1, allow_inf_nan=False
+    )
+    face_blink_open_ear_ratio: float = Field(
+        default=0.85, gt=0, lt=1, allow_inf_nan=False
+    )
+    face_blink_minimum_open_ear: float = Field(
+        default=0.12, gt=0, lt=1, allow_inf_nan=False
+    )
+    face_head_turn_minimum_delta: float = Field(
+        default=0.07, gt=0, lt=1, allow_inf_nan=False
+    )
+    face_head_return_max_delta: float = Field(
+        default=0.06, gt=0, lt=1, allow_inf_nan=False
+    )
+    face_processing_timeout_seconds: float = Field(
+        default=60, gt=0, le=300, allow_inf_nan=False
+    )
     max_image_bytes: int = 5 * 1024 * 1024
     max_liveness_upload_bytes: int = 12 * 1024 * 1024
     max_gps_accuracy_meters: float = Field(default=100, gt=0, le=1000, allow_inf_nan=False)

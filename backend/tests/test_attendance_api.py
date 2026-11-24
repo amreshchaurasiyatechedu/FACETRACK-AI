@@ -13,6 +13,7 @@ from app.db import Base, get_db
 from app.main import app
 from app.models import (
     AttendancePolicy,
+    AttendanceCorrectionRequest,
     AttendanceRecord,
     LocationVerification,
     Organization,
@@ -105,6 +106,125 @@ def test_policy_can_record_checkin_without_optional_verification(attendance_clie
     assert duplicate.status_code == 409
 
 
+def test_manual_attendance_exception_requires_review_and_stays_unverified(attendance_client) -> None:
+    send, employee_headers, site_id, test_sessions = attendance_client
+    with test_sessions() as db:
+        employee = db.scalar(select(User).where(User.email == "person@example.com"))
+        assert employee is not None
+        organization_id = employee.organization_id
+        db.add(RoleDefinition(name=Role.ADMIN.value, display_name="Administrator"))
+        db.add(RoleDefinition(name=Role.MANAGER.value, display_name="Manager"))
+        db.flush()
+        admin = User(
+            organization_id=organization_id,
+            email="admin@example.com",
+            full_name="Test Admin",
+            password_hash=hash_password("test-password-with-enough-length"),
+            role=Role.ADMIN.value,
+        )
+        manager = User(
+            organization_id=organization_id,
+            email="manager@example.com",
+            full_name="Unassigned Manager",
+            password_hash=hash_password("test-password-with-enough-length"),
+            role=Role.MANAGER.value,
+        )
+        db.add_all([admin, manager])
+        db.commit()
+        admin_tokens = create_session_tokens(db, admin.id)
+        manager_tokens = create_session_tokens(db, manager.id)
+        db.commit()
+        admin_headers = {"Authorization": f"Bearer {admin_tokens['access_token']}"}
+        manager_headers = {"Authorization": f"Bearer {manager_tokens['access_token']}"}
+
+    async def request_json(path, headers, payload):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.post(path, headers=headers, json=payload)
+
+    work_date = datetime.now(timezone.utc).date() - timedelta(days=1)
+    request_payload = {
+        "requested_work_date": work_date.isoformat(),
+        "requested_site_id": site_id,
+        "requested_check_in": datetime(
+            work_date.year,
+            work_date.month,
+            work_date.day,
+            9,
+            tzinfo=timezone.utc,
+        ).isoformat(),
+        "reason": "Camera was unavailable during check-in",
+    }
+    request_path = "/api/attendance/manual-exceptions"
+    future_date = datetime.now(timezone.utc).date() + timedelta(days=1)
+    future_payload = {
+        **request_payload,
+        "requested_work_date": future_date.isoformat(),
+        "requested_check_in": datetime(
+            future_date.year,
+            future_date.month,
+            future_date.day,
+            9,
+            tzinfo=timezone.utc,
+        ).isoformat(),
+    }
+    future_request = asyncio.run(request_json(request_path, employee_headers, future_payload))
+    assert future_request.status_code == 422
+
+    submitted = asyncio.run(request_json(request_path, employee_headers, request_payload))
+    assert submitted.status_code == 201
+    assert submitted.json()["request_type"] == "manual_exception"
+    assert submitted.json()["status"] == "pending"
+
+    duplicate = asyncio.run(request_json(request_path, employee_headers, request_payload))
+    assert duplicate.status_code == 409
+
+    async def get_requests(headers):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.get("/api/attendance/corrections", headers=headers)
+
+    request_id = submitted.json()["id"]
+    request_list = asyncio.run(get_requests(employee_headers))
+    assert request_list.status_code == 200
+    assert request_list.json()[0]["requested_work_date"] == work_date.isoformat()
+    assert request_list.json()[0]["requested_site_name"] == "Test site"
+
+    review_path = f"/api/attendance/corrections/{request_id}/review"
+    denied = asyncio.run(
+        request_json(review_path, employee_headers, {"approve": True})
+    )
+    assert denied.status_code == 403
+    unassigned_manager = asyncio.run(
+        request_json(review_path, manager_headers, {"approve": True})
+    )
+    assert unassigned_manager.status_code == 403
+
+    approved = asyncio.run(request_json(review_path, admin_headers, {"approve": True}))
+    assert approved.status_code == 200
+    assert approved.json()["request_type"] == "manual_exception"
+    assert approved.json()["status"] == "approved"
+    assert approved.json()["attendance_id"] is not None
+
+    with test_sessions() as db:
+        record = db.get(AttendanceRecord, approved.json()["attendance_id"])
+        exception_request = db.get(AttendanceCorrectionRequest, request_id)
+        assert record is not None
+        assert exception_request is not None
+        assert record.work_date == work_date.isoformat()
+        assert record.site_id == site_id
+        assert record.record_source == "manual_exception"
+        assert record.face_verified is False
+        assert record.location_verified is False
+        assert record.latitude is None
+        assert record.longitude is None
+        assert exception_request.attendance_id == record.id
+
+
 def test_personal_dashboard_uses_only_the_authenticated_users_records(attendance_client) -> None:
     send, headers, site_id, _ = attendance_client
     check_in = asyncio.run(send({"site_id": str(site_id)}, headers))
@@ -125,6 +245,90 @@ def test_personal_dashboard_uses_only_the_authenticated_users_records(attendance
     assert len(payload["records"]) == 1
     assert payload["records"][0]["id"] == check_in.json()["id"]
     assert payload["range_start"] <= payload["range_end"] == payload["today"]
+
+
+def test_personal_dashboard_returns_zero_statistics_without_records(attendance_client) -> None:
+    _, headers, _, _ = attendance_client
+
+    async def get_dashboard():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.get("/api/attendance/my-dashboard", headers=headers)
+
+    response = asyncio.run(get_dashboard())
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["attendance_days"] == 0
+    assert payload["attendance_percentage"] == 0
+    assert payload["records"] == []
+    assert payload["trend"]
+
+
+def test_face_processing_timeout_rejects_attendance_without_recording(
+    attendance_client,
+    monkeypatch,
+) -> None:
+    import time
+
+    from app.core.config import settings
+    from app.models import RecognitionAttempt
+    from app.routers import attendance as attendance_router
+
+    send, headers, site_id, test_sessions = attendance_client
+    monkeypatch.setattr(settings, "face_processing_timeout_seconds", 0.05)
+
+    def slow_liveness(*_args, **_kwargs):
+        time.sleep(0.2)
+        return b"verified camera frame"
+
+    monkeypatch.setattr(attendance_router, "verify_liveness_challenge", slow_liveness)
+    with test_sessions() as db:
+        user = db.scalar(select(User))
+        policy = db.scalar(select(AttendancePolicy))
+        assert user is not None
+        assert policy is not None
+        user.face_embedding = b"encrypted-profile"
+        user.face_consent_at = datetime.now(timezone.utc)
+        policy.require_face = True
+        db.commit()
+
+    challenge = asyncio.run(
+        send({}, headers, "/api/attendance/liveness/challenge")
+    ).json()
+    files = [
+        ("frames", ("frame.jpg", f"frame-{index}".encode("ascii"), "image/jpeg"))
+        for index in range(8)
+    ]
+
+    async def submit_checkin():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.post(
+                "/api/attendance/check-in",
+                headers=headers,
+                data={
+                    "site_id": str(site_id),
+                    "challenge_id": challenge["challenge_id"],
+                },
+                files=files,
+            )
+
+    response = asyncio.run(submit_checkin())
+    assert response.status_code == 504
+    assert response.json()["detail"]["code"] == "FACE_PROCESSING_TIMEOUT"
+    with test_sessions() as db:
+        assert db.scalar(select(AttendanceRecord.id)) is None
+        attempt = db.scalar(
+            select(RecognitionAttempt).where(
+                RecognitionAttempt.reason == "processing_timeout"
+            )
+        )
+        assert attempt is not None
 
 
 @pytest.mark.parametrize(
@@ -252,7 +456,7 @@ def test_attendance_face_verification_computes_similarity_on_backend(
     monkeypatch.setattr(
         face_service,
         "_embedding",
-        lambda _image: np.asarray([1.0, 0.0], dtype=np.float32),
+        lambda _image, _diagnostics=None: np.asarray([1.0, 0.0], dtype=np.float32),
     )
     encrypted_profile = face_service.create_encrypted_embedding(b"enrollment frame")
     with test_sessions() as db:
@@ -270,13 +474,20 @@ def test_attendance_face_verification_computes_similarity_on_backend(
     monkeypatch.setattr(
         face_service,
         "_embedding",
-        lambda _image: np.asarray(candidate, dtype=np.float32),
+        lambda _image, _diagnostics=None: np.asarray(candidate, dtype=np.float32),
     )
+    compared_frames: list[bytes] = []
     if liveness_status:
-        def reject_liveness(_frames, _actions):
+        def reject_liveness(_frames, _actions, **_kwargs):
             raise face_service.LivenessVerificationError(
                 liveness_status,
                 "test liveness outcome",
+                diagnostics={
+                    "frames_received": 16,
+                    "frames_decoded": 16,
+                    "frames_with_face": 15,
+                    "blink_detected": liveness_status != "failed",
+                },
             )
 
         monkeypatch.setattr(attendance_router, "verify_liveness_challenge", reject_liveness)
@@ -284,7 +495,18 @@ def test_attendance_face_verification_computes_similarity_on_backend(
         monkeypatch.setattr(
             attendance_router,
             "verify_liveness_challenge",
-            lambda _frames, _actions: None,
+            lambda _frames, _actions, **_kwargs: b"verified camera frame",
+        )
+        original_compare = attendance_router.compare_encrypted_embedding
+
+        def compare_selected_frame(image_bytes, encrypted_embedding, **kwargs):
+            compared_frames.append(image_bytes)
+            return original_compare(image_bytes, encrypted_embedding, **kwargs)
+
+        monkeypatch.setattr(
+            attendance_router,
+            "compare_encrypted_embedding",
+            compare_selected_frame,
         )
     challenge = asyncio.run(
         send({}, headers, "/api/attendance/liveness/challenge")
@@ -309,15 +531,29 @@ def test_attendance_face_verification_computes_similarity_on_backend(
 
     response = asyncio.run(submit_checkin())
     assert response.status_code == expected_status, response.text
+    if not liveness_status:
+        assert compared_frames == [b"verified camera frame"]
     if expected_match:
         assert response.json()["face_verified"] is True
         assert response.json()["face_distance"] == pytest.approx(0.2)
     else:
         if liveness_status:
-            assert response.json()["detail"] == "test liveness outcome"
+            assert response.json()["detail"] == {
+                "code": f"LIVENESS_CHECK_{liveness_status.upper()}",
+                "message": "test liveness outcome",
+                "diagnostics": {
+                    "frames_received": 16,
+                    "frames_decoded": 16,
+                    "frames_with_face": 15,
+                    "blink_detected": liveness_status != "failed",
+                },
+            }
             expected_reason = f"liveness_{liveness_status}"
         else:
-            assert response.json()["detail"] == "Face verification did not match the enrolled profile"
+            assert response.json()["detail"] == {
+                "code": "FACE_MISMATCH",
+                "message": "Face verification did not match the enrolled profile.",
+            }
             expected_reason = "face_mismatch"
         with test_sessions() as db:
             attempt = db.scalar(
@@ -327,7 +563,145 @@ def test_attendance_face_verification_computes_similarity_on_backend(
             assert db.scalar(select(AttendanceRecord.id)) is None
 
 
+def test_face_preflight_then_gps_checkin_consumes_one_time_proof(attendance_client, monkeypatch) -> None:
+    from cryptography.fernet import Fernet
+
+    from app.core.config import settings
+    from app.models import LivenessChallenge, User
+    from app.routers import attendance as attendance_router
+    from app.services import face as face_service
+
+    send, headers, site_id, test_sessions = attendance_client
+    monkeypatch.setattr(settings, "face_encryption_key", Fernet.generate_key().decode("ascii"))
+    compared_frames: list[bytes] = []
+    monkeypatch.setattr(
+        attendance_router,
+        "verify_liveness_challenge",
+        lambda _frames, _actions, **_kwargs: b"selected blink frame",
+    )
+    monkeypatch.setattr(
+        attendance_router,
+        "compare_encrypted_embedding",
+        lambda image, _profile, **_kwargs: compared_frames.append(image) or 0.1,
+    )
+    with test_sessions() as db:
+        user = db.scalar(select(User))
+        policy = db.scalar(select(AttendancePolicy))
+        assert user is not None
+        assert policy is not None
+        user.face_embedding = face_service._cipher().encrypt(b"[1.0,0.0]")
+        user.face_consent_at = datetime.now(timezone.utc)
+        policy.require_face = True
+        policy.require_location = True
+        policy.face_distance_threshold = 0.3
+        db.commit()
+
+    challenge = asyncio.run(
+        send({}, headers, "/api/attendance/liveness/challenge")
+    ).json()
+    files = [
+        ("frames", ("frame.jpg", f"frame-{index}".encode("ascii"), "image/jpeg"))
+        for index in range(24)
+    ]
+
+    async def preflight():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.post(
+                "/api/attendance/verify-face",
+                headers=headers,
+                data={
+                    "challenge_id": challenge["challenge_id"],
+                    "operation": "check_in",
+                },
+                files=files,
+            )
+
+    verified = asyncio.run(preflight())
+    assert verified.status_code == 200, verified.text
+    assert compared_frames == [b"selected blink frame"]
+    assert verified.json()["face_verified"] is True
+    assert verified.json()["liveness_verified"] is True
+    token = verified.json()["verification_token"]
+    assert isinstance(token, str) and token
+    with test_sessions() as db:
+        challenge_row = db.get(LivenessChallenge, challenge["challenge_id"])
+        assert challenge_row is not None
+        assert challenge_row.used_at is None
+
+    async def submit(
+        token_value: str,
+        latitude: str = "37.422",
+        longitude: str = "-122.084",
+    ):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.post(
+                "/api/attendance/check-in",
+                headers=headers,
+                data={
+                    "site_id": str(site_id),
+                    "latitude": latitude,
+                    "longitude": longitude,
+                    "accuracy_meters": "5",
+                    "face_verification_token": token_value,
+                },
+            )
+
+    tampered = asyncio.run(submit(token + "x"))
+    assert tampered.status_code == 422
+    assert tampered.json()["detail"]["code"] == "FACE_VERIFICATION_TOKEN_INVALID"
+    with test_sessions() as db:
+        assert db.scalar(select(AttendanceRecord.id)) is None
+
+    outside = asyncio.run(submit(token, latitude="37.5"))
+    assert outside.status_code == 403
+    assert outside.json()["detail"]["code"] == "OUTSIDE_GEOFENCE"
+    with test_sessions() as db:
+        assert db.scalar(select(AttendanceRecord.id)) is None
+        challenge_row = db.get(LivenessChallenge, challenge["challenge_id"])
+        assert challenge_row is not None
+        assert challenge_row.used_at is None
+
+    check_in = asyncio.run(submit(token))
+    assert check_in.status_code == 201, check_in.text
+    assert check_in.json()["face_verified"] is True
+    assert check_in.json()["location_verified"] is True
+    assert check_in.json()["face_distance"] == pytest.approx(0.1)
+    replay = asyncio.run(submit(token))
+    assert replay.status_code == 422
+    with test_sessions() as db:
+        assert len(list(db.scalars(select(AttendanceRecord.id)))) == 1
+        challenge_row = db.get(LivenessChallenge, challenge["challenge_id"])
+        assert challenge_row is not None
+        assert challenge_row.used_at is not None
+
+
+def test_face_debug_diagnostics_are_not_returned_in_production(monkeypatch) -> None:
+    from app.core.config import settings
+    from app.routers import attendance as attendance_router
+
+    monkeypatch.setattr(settings, "environment", "production")
+
+    detail = attendance_router._face_error_detail(
+        "NO_FACE_DETECTED",
+        "Face detection was unstable.",
+        {"frames_received": 16, "frames_with_face": 12},
+    )
+
+    assert detail == {
+        "code": "NO_FACE_DETECTED",
+        "message": "Face detection was unstable.",
+    }
+
+
 def test_check_in_and_check_out_store_server_verified_location_results(attendance_client) -> None:
+    from time import sleep
+
     send, headers, site_id, test_sessions = attendance_client
     with test_sessions() as db:
         policy = db.scalar(select(AttendancePolicy))
@@ -374,6 +748,7 @@ def test_check_in_and_check_out_store_server_verified_location_results(attendanc
             150,
         )
 
+    sleep(0.01)
     check_out = asyncio.run(
         send(
             {
@@ -414,6 +789,8 @@ def test_check_in_and_check_out_require_face_liveness_and_geofenced_location(
     attendance_client,
     monkeypatch,
 ) -> None:
+    import time
+
     import numpy as np
     from cryptography.fernet import Fernet
 
@@ -429,7 +806,7 @@ def test_check_in_and_check_out_require_face_liveness_and_geofenced_location(
     monkeypatch.setattr(
         face_service,
         "_embedding",
-        lambda _image: np.asarray([1.0, 0.0], dtype=np.float32),
+        lambda _image, _diagnostics=None: np.asarray([1.0, 0.0], dtype=np.float32),
     )
     with test_sessions() as db:
         user = db.scalar(select(User))
@@ -443,7 +820,11 @@ def test_check_in_and_check_out_require_face_liveness_and_geofenced_location(
         db.commit()
         assert db.get(FaceProfile, user.id) is not None
 
-    monkeypatch.setattr(attendance_router, "verify_liveness_challenge", lambda _frames, _actions: None)
+    monkeypatch.setattr(
+        attendance_router,
+        "verify_liveness_challenge",
+        lambda _frames, _actions, **_kwargs: b"verified camera frame",
+    )
 
     async def submit_with_challenge(path: str, data: dict[str, str]):
         challenge = await send({}, headers, "/api/attendance/liveness/challenge")
@@ -476,6 +857,7 @@ def test_check_in_and_check_out_require_face_liveness_and_geofenced_location(
     assert check_in.json()["face_distance"] == pytest.approx(0)
     assert check_in.json()["check_in_distance_meters"] == 0
 
+    time.sleep(0.01)
     check_out = asyncio.run(submit_with_challenge("/api/attendance/check-out", gps))
     assert check_out.status_code == 200, check_out.text
     assert check_out.json()["face_verified"] is True

@@ -13,6 +13,7 @@ from app.db import Base, get_db
 from app.main import app
 from app.models import (
     AuthSession,
+    AttendanceRecord,
     AuditLog,
     Department,
     LoginEvent,
@@ -20,6 +21,9 @@ from app.models import (
     RegistrationInvite,
     Role,
     RoleDefinition,
+    Site,
+    StudentProfile,
+    StudentRegistrationRequest,
     User,
 )
 
@@ -103,6 +107,7 @@ def auth_client():
             department_id=department.id,
             email="new@example.com",
             role=Role.STUDENT.value,
+            student_number="STU-NEW",
             token_hash=token_hash(invite_raw),
             expires_at=datetime.now(timezone.utc) + timedelta(days=1),
         )
@@ -176,23 +181,453 @@ def test_versioned_api_routes_are_available_in_openapi(auth_client) -> None:
     assert "/api/v1/attendance/check-in" in schema.json()["paths"]
 
 
-def test_invitation_registers_fixed_role_once(auth_client) -> None:
+def test_student_invitation_requires_approval_and_never_issues_tokens(auth_client) -> None:
     request = auth_client["request"]
     payload = {
         "invitation_token": auth_client["invite"],
+        "email": "new@example.com",
         "full_name": "New Student",
+        "student_number": "STU-NEW",
+        "phone_number": "555-0101",
+        "course": "Computer Science",
+        "class_division": "B",
+        "academic_year": "2025-2026",
         "password": "student-password-long-enough",
     }
-    response = asyncio.run(request("POST", "/api/auth/register", json=payload))
-    assert response.status_code == 201
-    assert response.json()["refresh_token"]
+    legacy_register = asyncio.run(
+        request(
+            "POST",
+            "/api/auth/register",
+            json={
+                "invitation_token": payload["invitation_token"],
+                "full_name": payload["full_name"],
+                "password": payload["password"],
+            },
+        )
+    )
+    assert legacy_register.status_code == 409
+    assert legacy_register.json()["detail"]["code"] == "STUDENT_REGISTRATION_REQUIRED"
 
-    duplicate = asyncio.run(request("POST", "/api/auth/register", json=payload))
+    preview = asyncio.run(
+        request(
+            "POST",
+            "/api/auth/student-registration/preview",
+            json={"invitation_token": auth_client["invite"]},
+        )
+    )
+    assert preview.status_code == 200
+    assert preview.json()["email"] == "new@example.com"
+    assert preview.json()["student_number"] == "STU-NEW"
+
+    response = asyncio.run(
+        request("POST", "/api/auth/student-registration", json=payload)
+    )
+    assert response.status_code == 202
+    assert response.json()["status"] == "pending"
+
+    pending_login = asyncio.run(
+        request(
+            "POST",
+            "/api/auth/login",
+            json={"email": payload["email"], "password": payload["password"]},
+        )
+    )
+    assert pending_login.status_code == 403
+    assert pending_login.json()["detail"]["code"] == "REGISTRATION_PENDING"
+
+    duplicate = asyncio.run(
+        request("POST", "/api/auth/student-registration", json=payload)
+    )
     assert duplicate.status_code == 400
     with auth_client["sessions"]() as db:
         student = db.scalar(select(User).where(User.email == "new@example.com"))
         assert student.role == Role.STUDENT.value
         assert student.department_id is not None
+        assert not student.is_active
+        assert student.student_profile.course == "Computer Science"
+        registration = db.scalar(
+            select(StudentRegistrationRequest).where(
+                StudentRegistrationRequest.user_id == student.id
+            )
+        )
+        assert registration.status == "pending"
+
+
+def test_admin_invitation_generation_validation_and_single_use_student_registration(auth_client) -> None:
+    request = auth_client["request"]
+    with auth_client["sessions"]() as db:
+        department_id = db.scalar(select(Department.id).where(Department.name == "Engineering"))
+        organization = db.scalar(select(Organization).where(Organization.name == "Auth test organization"))
+        student = User(
+            organization_id=organization.id,
+            department_id=department_id,
+            email="existing.student@example.com",
+            full_name="Existing Student",
+            password_hash=hash_password("existing-student-password"),
+            role=Role.STUDENT.value,
+            student_number="STU-EXISTING",
+            is_active=True,
+        )
+        db.add(student)
+        db.flush()
+        student_tokens = create_session_tokens(db, student.id)
+        db.commit()
+        student_headers = {"Authorization": f"Bearer {student_tokens['access_token']}"}
+
+    invite_payload = {
+        "email": "managed.student@example.com",
+        "role": "student",
+        "department_id": department_id,
+        "student_number": "STU-MANAGED",
+        "expires_in_days": 3,
+    }
+    unauthorized = asyncio.run(
+        request("POST", "/api/admin/invitations", json=invite_payload)
+    )
+    assert unauthorized.status_code == 401
+    manager_denied = asyncio.run(
+        request(
+            "POST",
+            "/api/admin/invitations",
+            headers=auth_client["manager"],
+            json=invite_payload,
+        )
+    )
+    assert manager_denied.status_code == 403
+    student_denied = asyncio.run(
+        request(
+            "POST",
+            "/api/admin/invitations",
+            headers=student_headers,
+            json=invite_payload,
+        )
+    )
+    assert student_denied.status_code == 403
+    student_list_denied = asyncio.run(
+        request("GET", "/api/admin/invitations", headers=student_headers)
+    )
+    assert student_list_denied.status_code == 403
+
+    created = asyncio.run(
+        request(
+            "POST",
+            "/api/admin/invitations",
+            headers=auth_client["admin"],
+            json=invite_payload,
+        )
+    )
+    assert created.status_code == 201
+    invitation = created.json()
+    assert invitation["role"] == "student"
+    assert invitation["expires_in_days"] == 3
+    assert invitation["invitation_token"]
+    with auth_client["sessions"]() as db:
+        stored_invite = db.scalar(
+            select(RegistrationInvite).where(
+                RegistrationInvite.email == invite_payload["email"]
+            )
+        )
+        assert stored_invite.organization_id == organization.id
+        assert stored_invite.token_hash == token_hash(invitation["invitation_token"])
+        assert stored_invite.token_hash != invitation["invitation_token"]
+        invite_expiry = stored_invite.expires_at
+        if invite_expiry.tzinfo is None:
+            invite_expiry = invite_expiry.replace(tzinfo=timezone.utc)
+        assert invite_expiry > datetime.now(timezone.utc) + timedelta(days=2)
+
+    active_list = asyncio.run(
+        request("GET", "/api/admin/invitations?status=active", headers=auth_client["admin"])
+    )
+    listed_invitation = next(item for item in active_list.json() if item["id"] == invitation["id"])
+    assert listed_invitation["status"] == "active"
+    assert "invitation_token" not in listed_invitation
+
+    token_payload = {"invitation_token": invitation["invitation_token"]}
+    validated = asyncio.run(request("POST", "/api/auth/invitations/validate", json=token_payload))
+    assert validated.status_code == 200
+    assert validated.json()["role"] == "student"
+    assert validated.json()["email"] == invite_payload["email"]
+    assert validated.json()["organization_name"] == organization.name
+
+    registration_payload = {
+        **token_payload,
+        "email": invite_payload["email"],
+        "student_number": invite_payload["student_number"],
+        "full_name": "Managed Student",
+        "phone_number": "555-0123",
+        "course": "Computer Science",
+        "class_division": "A",
+        "academic_year": "2026-2027",
+        "password": "managed-student-password",
+    }
+    mismatched = {
+        **registration_payload,
+        "student_number": "STU-WRONG",
+    }
+    assert asyncio.run(
+        request("POST", "/api/auth/student-registration", json=mismatched)
+    ).status_code == 422
+    assert asyncio.run(request("POST", "/api/auth/invitations/validate", json=token_payload)).status_code == 200
+
+    submitted = asyncio.run(
+        request("POST", "/api/auth/student-registration", json=registration_payload)
+    )
+    assert submitted.status_code == 202
+    assert submitted.json()["status"] == "pending"
+    used_token = asyncio.run(
+        request("POST", "/api/auth/invitations/validate", json=token_payload)
+    )
+    assert used_token.status_code == 400
+    used_list = asyncio.run(
+        request("GET", "/api/admin/invitations?status=used", headers=auth_client["admin"])
+    )
+    assert any(item["id"] == invitation["id"] and item["status"] == "used" for item in used_list.json())
+
+    with auth_client["sessions"]() as db:
+        stored_invite = db.get(RegistrationInvite, invitation["id"])
+        registered_student = db.scalar(
+            select(User).where(User.email == invite_payload["email"])
+        )
+        assert stored_invite.used_at is not None
+        assert registered_student is not None
+        assert registered_student.role == Role.STUDENT.value
+        assert not registered_student.is_active
+
+
+def test_revoked_and_expired_invitations_cannot_validate_or_register(auth_client) -> None:
+    request = auth_client["request"]
+    token_payloads = []
+    invite_ids = []
+    for suffix in ("revoked", "expired"):
+        created = asyncio.run(
+            request(
+                "POST",
+                "/api/admin/invitations",
+                headers=auth_client["admin"],
+                json={
+                    "email": f"{suffix}.invite@example.com",
+                    "role": "student",
+                    "student_number": f"STU-{suffix.upper()}",
+                    "expires_in_days": 2,
+                },
+            )
+        )
+        assert created.status_code == 201
+        token_payloads.append({"invitation_token": created.json()["invitation_token"]})
+        invite_ids.append(created.json()["id"])
+
+    revoked = asyncio.run(
+        request(
+            "POST",
+            f"/api/admin/invitations/{invite_ids[0]}/revoke",
+            headers=auth_client["admin"],
+        )
+    )
+    assert revoked.status_code == 200
+    assert revoked.json()["status"] == "revoked"
+    with auth_client["sessions"]() as db:
+        expired_invite = db.get(RegistrationInvite, invite_ids[1])
+        expired_invite.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+
+    for payload in token_payloads:
+        validation = asyncio.run(
+            request("POST", "/api/auth/invitations/validate", json=payload)
+        )
+        registration = asyncio.run(
+            request("POST", "/api/auth/student-registration/preview", json=payload)
+        )
+        assert validation.status_code == 400
+        assert registration.status_code == 400
+
+    expired_list = asyncio.run(
+        request("GET", "/api/admin/invitations?status=expired", headers=auth_client["admin"])
+    )
+    revoked_list = asyncio.run(
+        request("GET", "/api/admin/invitations?status=revoked", headers=auth_client["admin"])
+    )
+    assert any(item["id"] == invite_ids[1] for item in expired_list.json())
+    assert any(item["id"] == invite_ids[0] for item in revoked_list.json())
+
+
+def test_admin_approval_activates_student_and_allows_self_service_profile_updates(auth_client) -> None:
+    request = auth_client["request"]
+    registration_payload = {
+        "invitation_token": auth_client["invite"],
+        "email": "new@example.com",
+        "full_name": "New Student",
+        "student_number": "STU-NEW",
+        "phone_number": "555-0101",
+        "course": "Computer Science",
+        "class_division": "B",
+        "academic_year": "2025-2026",
+        "password": "student-password-long-enough",
+    }
+    submitted = asyncio.run(
+        request("POST", "/api/auth/student-registration", json=registration_payload)
+    )
+    assert submitted.status_code == 202
+
+    pending = asyncio.run(
+        request(
+            "GET",
+            "/api/admin/student-registrations",
+            headers=auth_client["admin"],
+        )
+    )
+    assert pending.status_code == 200
+    assert len(pending.json()) == 1
+    registration_id = pending.json()[0]["id"]
+    with auth_client["sessions"]() as db:
+        student_id = db.scalar(select(User.id).where(User.email == "new@example.com"))
+    activation_bypass = asyncio.run(
+        request(
+            "PATCH",
+            f"/api/admin/users/{student_id}/activation",
+            headers=auth_client["admin"],
+            json={"is_active": True},
+        )
+    )
+    assert activation_bypass.status_code == 409
+
+    manager_list = asyncio.run(
+        request(
+            "GET",
+            "/api/admin/student-registrations",
+            headers=auth_client["manager"],
+        )
+    )
+    assert manager_list.status_code == 403
+    manager_review = asyncio.run(
+        request(
+            "POST",
+            f"/api/admin/student-registrations/{registration_id}/review",
+            headers=auth_client["manager"],
+            json={"approve": True},
+        )
+    )
+    assert manager_review.status_code == 403
+
+    approved = asyncio.run(
+        request(
+            "POST",
+            f"/api/admin/student-registrations/{registration_id}/review",
+            headers=auth_client["admin"],
+            json={"approve": True},
+        )
+    )
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "approved"
+
+    login = asyncio.run(
+        request(
+            "POST",
+            "/api/auth/login",
+            json={
+                "email": registration_payload["email"],
+                "password": registration_payload["password"],
+            },
+        )
+    )
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    profile = asyncio.run(request("GET", "/api/auth/me", headers=headers))
+    assert profile.status_code == 200
+    assert profile.json()["account_status"] == "active"
+    assert profile.json()["department_name"] == "Engineering"
+    assert profile.json()["course"] == "Computer Science"
+
+    updated = asyncio.run(
+        request(
+            "PUT",
+            "/api/auth/profile",
+            headers=headers,
+            json={
+                "full_name": "Updated Student",
+                "phone_number": "555-0102",
+                "course": "Applied Computing",
+                "class_division": "C",
+                "academic_year": "2026-2027",
+                "role": "admin",
+                "student_number": "STU-ESCALATE",
+            },
+        )
+    )
+    assert updated.status_code == 200
+    assert updated.json()["role"] == "student"
+    assert updated.json()["student_number"] == "STU-NEW"
+    assert updated.json()["course"] == "Applied Computing"
+    assert updated.json()["class_division"] == "C"
+
+    already_reviewed = asyncio.run(
+        request(
+            "POST",
+            f"/api/admin/student-registrations/{registration_id}/review",
+            headers=auth_client["admin"],
+            json={"approve": False},
+        )
+    )
+    assert already_reviewed.status_code == 409
+
+
+def test_rejected_student_application_cannot_sign_in(auth_client) -> None:
+    request = auth_client["request"]
+    invitation = asyncio.run(
+        request(
+            "POST",
+            "/api/admin/invites",
+            headers=auth_client["admin"],
+            json={
+                "email": "rejected@example.com",
+                "role": "student",
+                "student_number": "STU-REJECT",
+            },
+        )
+    )
+    assert invitation.status_code == 201
+    registration_payload = {
+        "invitation_token": invitation.json()["invitation_token"],
+        "email": "rejected@example.com",
+        "full_name": "Rejected Student",
+        "student_number": "STU-REJECT",
+        "phone_number": "555-0103",
+        "course": "Mathematics",
+        "class_division": "A",
+        "academic_year": "2025-2026",
+        "password": "student-password-long-enough",
+    }
+    assert asyncio.run(
+        request("POST", "/api/auth/student-registration", json=registration_payload)
+    ).status_code == 202
+    pending = asyncio.run(
+        request("GET", "/api/admin/student-registrations", headers=auth_client["admin"])
+    )
+    registration_id = next(
+        row["id"] for row in pending.json() if row["email"] == "rejected@example.com"
+    )
+    rejected = asyncio.run(
+        request(
+            "POST",
+            f"/api/admin/student-registrations/{registration_id}/review",
+            headers=auth_client["admin"],
+            json={"approve": False, "reason": "Enrollment details need correction."},
+        )
+    )
+    assert rejected.status_code == 200
+    assert rejected.json()["status"] == "rejected"
+
+    login = asyncio.run(
+        request(
+            "POST",
+            "/api/auth/login",
+            json={
+                "email": registration_payload["email"],
+                "password": registration_payload["password"],
+            },
+        )
+    )
+    assert login.status_code == 403
+    assert login.json()["detail"]["code"] == "REGISTRATION_REJECTED"
 
 
 def test_login_issues_both_tokens_and_records_success_and_failure(auth_client) -> None:
@@ -474,6 +909,269 @@ def test_admin_can_manage_student_profiles_and_directory_filters(auth_client) ->
     assert first_page.json()["items"][0]["id"] != second_page.json()["items"][0]["id"]
 
 
+def test_department_course_search_uses_live_organization_data(auth_client) -> None:
+    request = auth_client["request"]
+    with auth_client["sessions"]() as db:
+        department = db.scalar(select(Department).where(Department.name == "Engineering"))
+        organization = db.scalar(select(Organization).where(Organization.name == "Auth test organization"))
+        student = User(
+            organization_id=organization.id,
+            department_id=department.id,
+            email="course.search@example.com",
+            full_name="Course Search Student",
+            password_hash=hash_password("student-search-password"),
+            role=Role.STUDENT.value,
+            student_number="STU-SEARCH",
+            is_active=True,
+            student_profile=StudentProfile(course="Applied Biology"),
+        )
+        db.add(student)
+        db.flush()
+        student_tokens = create_session_tokens(db, student.id)
+        db.commit()
+        student_headers = {"Authorization": f"Bearer {student_tokens['access_token']}"}
+
+    department_results = asyncio.run(
+        request(
+            "GET",
+            "/api/admin/department-course-options",
+            headers=auth_client["admin"],
+            params={"search": "engin"},
+        )
+    )
+    assert department_results.status_code == 200
+    assert department_results.json()["departments"] == [{"id": department.id, "name": "Engineering"}]
+
+    course_results = asyncio.run(
+        request(
+            "GET",
+            "/api/admin/department-course-options",
+            headers=student_headers,
+            params={"search": "biology"},
+        )
+    )
+    assert course_results.status_code == 200
+    assert course_results.json()["courses"] == ["Applied Biology"]
+
+    registration_results = asyncio.run(
+        request(
+            "POST",
+            "/api/auth/student-registration/course-options",
+            json={"invitation_token": auth_client["invite"]},
+            params={"search": "BIOLOGY"},
+        )
+    )
+    assert registration_results.status_code == 200
+    assert registration_results.json() == ["Applied Biology"]
+
+    directory_results = asyncio.run(
+        request(
+            "GET",
+            "/api/admin/users/directory",
+            headers=auth_client["admin"],
+            params={"role": "student", "course": "applied biology"},
+        )
+    )
+    assert directory_results.status_code == 200
+    assert directory_results.json()["total"] == 1
+    assert directory_results.json()["items"][0]["student_number"] == "STU-SEARCH"
+
+    unauthorized = asyncio.run(
+        request(
+            "GET",
+            "/api/admin/department-course-options",
+            params={"search": "biology"},
+        )
+    )
+    assert unauthorized.status_code == 401
+
+
+def test_student_course_search_matches_complete_names_and_single_characters(auth_client) -> None:
+    request = auth_client["request"]
+    profile_courses = [
+        "B.Sc Data Science",
+        "B.Sc Computer Science",
+        "B.Sc Applied Science",
+        "B.Sc IT",
+        "Finance and Banking",
+    ]
+    with auth_client["sessions"]() as db:
+        organization = db.scalar(select(Organization).where(Organization.name == "Auth test organization"))
+        engineering = db.scalar(select(Department).where(Department.name == "Engineering"))
+        db.add(Department(organization_id=organization.id, name="B.Com Accounting and Finance"))
+        for index, course in enumerate(profile_courses):
+            db.add(
+                User(
+                    organization_id=organization.id,
+                    department_id=engineering.id,
+                    email=f"course-{index}@example.com",
+                    full_name=f"Course Student {index}",
+                    password_hash=hash_password("course-search-test-password"),
+                    role=Role.STUDENT.value,
+                    student_number=f"STU-COURSE-{index}",
+                    is_active=index != 3,
+                    student_profile=StudentProfile(course=course),
+                )
+            )
+        db.commit()
+
+    source_names = set(profile_courses) | {
+        "B.Com Accounting and Finance",
+        "Engineering",
+        "Operations",
+    }
+    searches = [
+        "A",
+        "a",
+        "Acc",
+        "accounting",
+        "Data",
+        "Computer",
+        "Science",
+        "B.Com",
+        "IT",
+        "Finance",
+        "  accounting  ",
+        "Random text that does not exist",
+    ]
+    results_by_search = {}
+    for search in searches:
+        response = asyncio.run(
+            request(
+                "POST",
+                "/api/auth/student-registration/course-options",
+                json={"invitation_token": auth_client["invite"]},
+                params={"search": search},
+            )
+        )
+        assert response.status_code == 200
+        results = response.json()
+        normalized_search = search.strip().casefold()
+        expected = {
+            name for name in source_names
+            if normalized_search and normalized_search in name.casefold()
+        }
+        assert set(results) == expected
+        assert all(normalized_search in name.casefold() for name in results)
+        results_by_search[search] = set(results)
+
+    assert results_by_search["A"] == results_by_search["a"]
+    assert results_by_search["Acc"] == {"B.Com Accounting and Finance"}
+    assert results_by_search["accounting"] == {"B.Com Accounting and Finance"}
+    assert results_by_search["Data"] == {"B.Sc Data Science"}
+    assert results_by_search["Computer"] == {"B.Sc Computer Science"}
+    assert results_by_search["Science"] == {
+        "B.Sc Data Science",
+        "B.Sc Computer Science",
+        "B.Sc Applied Science",
+    }
+    assert results_by_search["B.Com"] == {"B.Com Accounting and Finance"}
+    assert results_by_search["IT"] == {"B.Sc IT"}
+    assert results_by_search["Finance"] == {
+        "B.Com Accounting and Finance",
+        "Finance and Banking",
+    }
+    assert results_by_search["Random text that does not exist"] == set()
+
+
+def test_department_search_returns_all_partial_matches(auth_client) -> None:
+    request = auth_client["request"]
+    with auth_client["sessions"]() as db:
+        organization = db.scalar(select(Organization).where(Organization.name == "Auth test organization"))
+        db.add_all(
+            Department(organization_id=organization.id, name=f"Accounting Program {index}")
+            for index in range(12)
+        )
+        db.commit()
+
+    response = asyncio.run(
+        request(
+            "GET",
+            "/api/admin/department-course-options",
+            headers=auth_client["admin"],
+            params={"search": "  ACCOUNTING  "},
+        )
+    )
+    assert response.status_code == 200
+    names = [department["name"] for department in response.json()["departments"]]
+    assert len(names) == 12
+    assert all("accounting" in name.casefold() for name in names)
+
+
+def test_student_soft_delete_is_admin_only_and_preserves_attendance(auth_client) -> None:
+    request = auth_client["request"]
+    with auth_client["sessions"]() as db:
+        department = db.scalar(select(Department).where(Department.name == "Engineering"))
+        organization = db.scalar(select(Organization).where(Organization.name == "Auth test organization"))
+        student = User(
+            organization_id=organization.id,
+            department_id=department.id,
+            email="student.delete@example.com",
+            full_name="Student To Deactivate",
+            password_hash=hash_password("student-delete-password"),
+            role=Role.STUDENT.value,
+            student_number="STU-DELETE",
+            is_active=True,
+            student_profile=StudentProfile(course="Physics"),
+        )
+        site = Site(organization_id=organization.id, name="Main Campus")
+        db.add_all([student, site])
+        db.flush()
+        student.face_embedding = b"encrypted-test-template"
+        attendance = AttendanceRecord(
+            organization_id=organization.id,
+            user_id=student.id,
+            site_id=site.id,
+            work_date="2026-03-14",
+        )
+        db.add(attendance)
+        db.flush()
+        attendance_id = attendance.id
+        student_id = student.id
+        student_tokens = create_session_tokens(db, student.id)
+        employee = db.scalar(select(User).where(User.email == "first@example.com"))
+        employee_tokens = create_session_tokens(db, employee.id)
+        db.commit()
+
+    student_headers = {"Authorization": f"Bearer {student_tokens['access_token']}"}
+    employee_headers = {"Authorization": f"Bearer {employee_tokens['access_token']}"}
+    for headers in (None, auth_client["manager"], employee_headers, student_headers):
+        response = asyncio.run(
+            request("DELETE", f"/api/admin/students/{student_id}", headers=headers)
+        )
+        assert response.status_code in (401, 403)
+
+    deleted = asyncio.run(
+        request(
+            "DELETE",
+            f"/api/admin/students/{student_id}",
+            headers=auth_client["admin"],
+        )
+    )
+    assert deleted.status_code == 200
+    assert deleted.json() == {
+        "id": student_id,
+        "is_active": False,
+        "face_enrolled": False,
+    }
+
+    with auth_client["sessions"]() as db:
+        retained_student = db.get(User, student_id)
+        assert retained_student is not None
+        assert retained_student.is_active is False
+        assert retained_student.face_profile is None
+        assert db.get(AttendanceRecord, attendance_id) is not None
+        student_sessions = list(db.scalars(select(AuthSession).where(AuthSession.user_id == student_id)))
+        assert student_sessions and all(session.revoked_at is not None for session in student_sessions)
+        audit = db.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "student.soft_deleted",
+                AuditLog.target_id == str(student_id),
+            )
+        )
+        assert audit is not None
+
+
 def test_admin_can_update_and_safely_delete_departments(auth_client) -> None:
     request = auth_client["request"]
     created = asyncio.run(
@@ -573,6 +1271,21 @@ def test_database_constraints_reject_unknown_roles_and_mismatched_identifiers(au
         with pytest.raises(IntegrityError):
             db.flush()
         db.rollback()
+
+
+def test_people_directory_returns_empty_page_for_no_matching_members(auth_client) -> None:
+    response = asyncio.run(
+        auth_client["request"](
+            "GET",
+            "/api/admin/users/directory",
+            headers=auth_client["admin"],
+            params={"role": "student"},
+        )
+    )
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 0
+    assert response.json()["items"] == []
 
 
 def test_directory_search_update_and_history_respect_manager_scope(auth_client) -> None:
@@ -989,8 +1702,16 @@ def test_face_enrollment_requires_consent_and_rejects_duplicate_profiles(
     from app.models import FaceProfile, RecognitionAttempt
     from app.routers import attendance as attendance_router
 
-    monkeypatch.setattr(attendance_router, "verify_liveness_challenge", lambda _frames, _actions: None)
-    monkeypatch.setattr(attendance_router, "create_encrypted_embedding", lambda _image: b"encrypted-profile")
+    monkeypatch.setattr(
+        attendance_router,
+        "verify_liveness_challenge",
+        lambda _frames, _actions, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        attendance_router,
+        "create_encrypted_embedding",
+        lambda _image, **_kwargs: b"encrypted-profile",
+    )
     monkeypatch.setattr(attendance_router, "encrypted_embedding_distance", lambda _first, _second: 0.1)
     ok, image = cv2.imencode(".jpg", np.full((160, 160, 3), 127, dtype=np.uint8))
     assert ok
@@ -1010,6 +1731,7 @@ def test_face_enrollment_requires_consent_and_rejects_duplicate_profiles(
         )
     )
     assert no_consent.status_code == 422
+    assert no_consent.json()["detail"]["code"] == "BIOMETRIC_CONSENT_REQUIRED"
     enrollment = asyncio.run(
         request(
             "POST",
@@ -1019,7 +1741,8 @@ def test_face_enrollment_requires_consent_and_rejects_duplicate_profiles(
             files=files,
         )
     )
-    assert enrollment.status_code == 204
+    assert enrollment.status_code == 200
+    assert enrollment.json()["face_enrolled"] is True
     with auth_client["sessions"]() as db:
         admin = db.scalar(select(User).where(User.email == "admin@example.com"))
         assert admin is not None
@@ -1046,6 +1769,12 @@ def test_face_enrollment_requires_consent_and_rejects_duplicate_profiles(
         )
     )
     assert duplicate.status_code == 409
+    assert duplicate.json()["detail"]["code"] == "FACE_PROFILE_ALREADY_IN_USE"
+    manager_me = asyncio.run(
+        request("GET", "/api/auth/me", headers=auth_client["manager"])
+    )
+    assert manager_me.status_code == 200
+    assert manager_me.json()["face_enrolled"] is False
     with auth_client["sessions"]() as db:
         rejected = db.scalar(
             select(RecognitionAttempt).where(

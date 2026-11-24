@@ -3,18 +3,64 @@ import { Link, Navigate, Outlet, Route, Routes, useLocation, useNavigate } from 
 import {
   Activity, ArrowDownToLine, ArrowRight, Building2, CalendarDays, Camera,
   Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Clock3, Edit3, Fingerprint,
-  FileText, LayoutDashboard, LogOut, MapPin, Menu, Search, Settings, ShieldCheck, Users, UserRound,
+  FileText, LayoutDashboard, LogOut, MapPin, Menu, Search, Settings, ShieldCheck, Trash2, Users, UserRound,
   KeyRound, Upload, X,
 } from "lucide-react";
 import api from "./api";
+import StudentRegistration from "./StudentRegistration";
+import { normalizeDepartmentSearch } from "./departmentSearch";
+import {
+  attachCameraStream,
+  cameraErrorCode,
+  cameraErrorMessage,
+  captureCameraFrame,
+  requestCameraStream,
+} from "./cameraCapture";
 
 const LocationMap = lazy(() => import("./LocationMap"));
 const AttendanceTrendChart = lazy(() => import("./AttendanceTrendChart"));
 const DepartmentAttendanceChart = lazy(() => import("./AttendanceAnalyticsCharts").then((module) => ({ default: module.DepartmentAttendanceChart })));
 const MonthlyAttendanceChart = lazy(() => import("./AttendanceAnalyticsCharts").then((module) => ({ default: module.MonthlyAttendanceChart })));
 
+function apiErrorMessage(error, fallback) {
+  const detail = error.response?.data?.detail;
+  if (typeof detail === "string") return detail;
+  if (typeof detail?.message === "string") return detail.message;
+  return error.message || fallback;
+}
+
+function apiErrorCode(error) {
+  const detail = error.response?.data?.detail;
+  return typeof detail?.code === "string" ? detail.code : error.code;
+}
+
+function logAttendanceEvent(event, details = {}) {
+  if (import.meta.env.DEV) {
+    console.info("[FaceTrack attendance]", { event, ...details });
+  }
+}
+
+const EMPTY_LIVENESS_DIAGNOSTICS = {
+  frames_attempted: 0,
+  frames_captured: 0,
+  frames_received: 0,
+  frames_decoded: 0,
+  frames_with_face: 0,
+  frames_with_both_eyes: 0,
+  face_detection_status: "pending",
+  face_landmark_model_status: "not_started",
+  retinaface_model_status: "not_started",
+  anti_spoof_model_status: "not_started",
+  left_eye_ear_latest: null,
+  right_eye_ear_latest: null,
+  ear_latest: null,
+};
+const LIVENESS_FRAMES_PER_ACTION = 12;
+const LIVENESS_TOTAL_FRAMES = LIVENESS_FRAMES_PER_ACTION * 2;
+
 const navItems = [
   { label: "Overview", path: "/", icon: LayoutDashboard },
+  { label: "Student dashboard", path: "/student-dashboard", icon: Activity },
   { label: "Reports", path: "/reports", icon: FileText },
   { label: "Attendance", path: "/attendance", icon: CalendarDays },
   { label: "People", path: "/people", icon: Users },
@@ -44,14 +90,29 @@ function useAuth() {
 }
 
 function Login({ onLogin }) {
+  const routeLocation = useLocation();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [fullName, setFullName] = useState("");
   const [invitationToken, setInvitationToken] = useState("");
   const [resetToken, setResetToken] = useState(new URLSearchParams(window.location.search).get("token") || "");
-  const [mode, setMode] = useState(window.location.pathname === "/reset-password" ? "reset" : "login");
+  const [mode, setMode] = useState(
+    routeLocation.pathname === "/reset-password"
+      ? "reset"
+      : routeLocation.pathname === "/student-login"
+        ? "student-login"
+        : "login",
+  );
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (routeLocation.pathname === "/student-login") {
+      setMode("student-login");
+    } else if (routeLocation.pathname === "/login") {
+      setMode((currentMode) => currentMode === "student-login" ? "login" : currentMode);
+    }
+  }, [routeLocation.pathname]);
+
   async function submit(event) {
     event.preventDefault(); setBusy(true); setError("");
     try {
@@ -70,7 +131,7 @@ function Login({ onLogin }) {
         await onLogin();
       }
     } catch (err) {
-      setError(err.response?.data?.detail || "Unable to sign in. Check your connection and try again.");
+      setError(apiErrorMessage(err, "Unable to sign in. Check your connection and try again."));
     } finally { setBusy(false); }
   }
   async function requestReset(event) {
@@ -78,7 +139,7 @@ function Login({ onLogin }) {
     try {
       const { data } = await api.post("/auth/password-reset/request", { email });
       setError(data.message);
-    } catch (err) { setError(err.response?.data?.detail || "Password reset delivery is temporarily unavailable."); }
+    } catch (err) { setError(apiErrorMessage(err, "Password reset delivery is temporarily unavailable.")); }
     finally { setBusy(false); }
   }
   return <main className="login-page">
@@ -96,20 +157,22 @@ function Login({ onLogin }) {
     <div className="login-form-wrap">
       <form className="login-form" onSubmit={mode === "forgot" ? requestReset : submit}>
         <div className="mobile-brand brand"><div className="brand-mark"><Fingerprint size={22} /></div><span>FaceTrack<span className="brand-light"> AI</span></span></div>
-        <div className="form-kicker">{mode === "register" ? "INVITATION" : mode === "reset" ? "ACCOUNT RECOVERY" : "WELCOME BACK"}</div>
-        <h2>{mode === "register" ? "Create your account" : mode === "reset" ? "Set a new password" : "Sign in to your workspace"}</h2>
-        <p className="form-subtitle">{mode === "register" ? "Complete your invitation to join your organization." : mode === "reset" ? "Choose a new password for your account." : "Enter your credentials to continue."}</p>
+        <div className="form-kicker">{mode === "register" ? "INVITATION" : mode === "reset" ? "ACCOUNT RECOVERY" : mode === "student-login" ? "STUDENT ACCESS" : "WELCOME BACK"}</div>
+        <h2>{mode === "register" ? "Create your account" : mode === "reset" ? "Set a new password" : mode === "student-login" ? "Student sign in" : "Sign in to your workspace"}</h2>
+        <p className="form-subtitle">{mode === "register" ? "Complete your invitation to join your organization." : mode === "reset" ? "Choose a new password for your account." : mode === "student-login" ? "Sign in after your application has been approved." : "Enter your credentials to continue."}</p>
         {mode === "register" && <><label htmlFor="full-name">Full name</label><input id="full-name" value={fullName} onChange={(e) => setFullName(e.target.value)} required /><label htmlFor="invite">Invitation token</label><input id="invite" value={invitationToken} onChange={(e) => setInvitationToken(e.target.value)} required /></>}
         {mode === "reset" && <><label htmlFor="reset-token">Reset token</label><input id="reset-token" value={resetToken} onChange={(e) => setResetToken(e.target.value)} required /></>}
-        {(mode === "login" || mode === "register") && <><label htmlFor="email">Work email</label>
+        {(mode === "login" || mode === "student-login" || mode === "register") && <><label htmlFor="email">{mode === "student-login" ? "Student email" : "Work email"}</label>
         <input id="email" type="email" autoComplete="username" placeholder="you@organization.com" value={email} onChange={(e) => setEmail(e.target.value)} required /></>}
-        {mode === "login" && <div className="label-row"><label htmlFor="password">Password</label><button type="button" className="inline-link" onClick={() => setMode("forgot")}>Forgot password?</button></div>}
+        {(mode === "login" || mode === "student-login") && <div className="label-row"><label htmlFor="password">Password</label>{mode === "login" && <button type="button" className="inline-link" onClick={() => setMode("forgot")}>Forgot password?</button>}</div>}
         {mode === "forgot" && <><label htmlFor="email">Work email</label><input id="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required /><button type="submit" className="primary-btn login-btn" disabled={busy}>{busy ? "Sending..." : "Send reset link"}</button></>}
-        {mode !== "forgot" && <>{mode !== "login" && <label htmlFor="password">Password</label>}
-        <input id="password" type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} placeholder={mode === "login" ? "Enter your password" : "At least 12 characters"} minLength={mode === "login" ? 8 : 12} value={password} onChange={(e) => setPassword(e.target.value)} required /></>}
+        {mode !== "forgot" && <>{mode !== "login" && mode !== "student-login" && <label htmlFor="password">Password</label>}
+        <input id="password" type="password" autoComplete={mode === "login" || mode === "student-login" ? "current-password" : "new-password"} placeholder={mode === "login" || mode === "student-login" ? "Enter your password" : "At least 12 characters"} minLength={mode === "login" || mode === "student-login" ? 8 : 12} value={password} onChange={(e) => setPassword(e.target.value)} required /></>}
         {error && <div className="error-box" role="alert">{error}</div>}
-        {mode !== "forgot" && <button className="primary-btn login-btn" disabled={busy}>{busy ? "Please wait..." : <>{mode === "login" ? "Sign in" : mode === "reset" ? "Update password" : "Create account"} <ArrowRight size={17} /></>}</button>}
+        {mode !== "forgot" && <button className="primary-btn login-btn" disabled={busy}>{busy ? "Please wait..." : <>{mode === "login" || mode === "student-login" ? "Sign in" : mode === "reset" ? "Update password" : "Create account"} <ArrowRight size={17} /></>}</button>}
         {mode === "login" && <button type="button" className="inline-link account-link" onClick={() => setMode("register")}>Have an invitation? Register</button>}
+        {mode === "login" && <Link className="inline-link account-link" to="/student-login">Student sign in</Link>}
+        {mode === "student-login" && <><Link className="inline-link account-link" to="/student-register">Register with a student invitation</Link><Link className="inline-link account-link" to="/login">Back to organization sign in</Link></>}
         {(mode === "forgot" || mode === "register" || mode === "reset") && <button type="button" className="inline-link account-link" onClick={() => setMode("login")}>Back to sign in</button>}
         <div className="secure-note"><ShieldCheck size={15} /> Your connection is secure and encrypted</div>
       </form>
@@ -127,7 +190,10 @@ function RequireAuth({ user }) {
 
 function RequireRole({ user, roles }) {
   if (!roles.includes(user?.role)) {
-    return <Navigate to={user?.role === "admin" || user?.role === "manager" ? "/" : "/attendance"} replace />;
+    const destination = user?.role === "admin" || user?.role === "manager"
+      ? "/"
+      : user?.role === "student" ? "/student-dashboard" : "/attendance";
+    return <Navigate to={destination} replace />;
   }
   return <Outlet />;
 }
@@ -138,8 +204,10 @@ function Shell({ user, logout }) {
   const [open, setOpen] = useState(false);
   const current = navItems.find((item) => item.path === location.pathname);
   const visibleNavItems = user?.role === "admin" || user?.role === "manager"
-    ? navItems
-    : navItems.filter((item) => item.path === "/attendance" || item.path === "/profile");
+    ? navItems.filter((item) => item.path !== "/student-dashboard")
+    : user?.role === "student"
+      ? navItems.filter((item) => ["/student-dashboard", "/attendance", "/profile"].includes(item.path))
+      : navItems.filter((item) => item.path === "/attendance" || item.path === "/profile");
   return <div className="app-shell">
     {open && <button className="mobile-scrim" aria-label="Close menu" onClick={() => setOpen(false)} />}
     <aside className={`sidebar ${open ? "sidebar-open" : ""}`}>
@@ -197,6 +265,7 @@ function Dashboard() {
   const [recordPage, setRecordPage] = useState(0);
   const [exportFormat, setExportFormat] = useState("xlsx");
   const [reviewingCorrection, setReviewingCorrection] = useState(null);
+  const [reviewMessage, setReviewMessage] = useState("");
   const load = useCallback(async (range) => {
     try {
       const params = range || (rangeStart && rangeEnd ? { start_date: rangeStart, end_date: rangeEnd } : {});
@@ -236,10 +305,14 @@ function Dashboard() {
       setError(detail || "Could not export attendance.");
     }
   }
-  async function reviewDashboardCorrection(requestId, approve) {
+  async function reviewDashboardCorrection(requestId, approve, requestType = "correction") {
+    if (approve && requestType === "manual_exception" && !window.confirm("Approve this manual attendance exception? This creates a clearly labeled attendance record without face or location verification.")) return;
     setReviewingCorrection(requestId);
     try {
-      await api.post(`/attendance/corrections/${requestId}/review`, { approve });
+      const { data } = await api.post(`/attendance/corrections/${requestId}/review`, { approve });
+      setReviewMessage(requestType === "manual_exception" && approve
+        ? `Manual exception approved. Attendance record #${data.attendance_id} was created without face or location verification.`
+        : `${requestType === "manual_exception" ? "Manual attendance request" : "Correction request"} ${approve ? "approved" : "rejected"}.`);
       await load(dashboard ? { start_date: dashboard.range_start, end_date: dashboard.range_end } : undefined);
     } catch (err) {
       setError(err.response?.data?.detail || "Could not review correction request.");
@@ -267,6 +340,7 @@ function Dashboard() {
   const pageRecords = filteredRecords.slice(recordPage * 10, recordPage * 10 + 10);
   return <>
     <PageHeading eyebrow={dashboardDate || "ORGANIZATION OVERVIEW"} title="Attendance dashboard" description="Organization attendance, staffing, and verification activity." actions={<><select aria-label="Export format" value={exportFormat} onChange={(event) => setExportFormat(event.target.value)}><option value="xlsx">Excel</option><option value="csv">CSV</option><option value="pdf">PDF</option></select><button className="secondary-btn" onClick={exportFile}><ArrowDownToLine size={16} /> Export report</button><Link className="primary-btn" to="/attendance"><Camera size={16} /> Check in</Link></>} />
+    <Toast message={reviewMessage} type="success" onDismiss={() => setReviewMessage("")} />
     {error && <div className="notice error-box" role="alert">{error}</div>}
     <form className="dashboard-filter-bar" onSubmit={applyDateRange}>
       <label>From<input type="date" value={rangeStart} max={rangeEnd || undefined} onChange={(event) => setRangeStart(event.target.value)} required /></label>
@@ -278,7 +352,7 @@ function Dashboard() {
       <StatCard label="TOTAL USERS" value={dashboard?.total_users ?? "—"} change="Active accounts" icon={Users} tone="mint" />
       <StatCard label="EMPLOYEES" value={dashboard?.employee_count ?? "—"} change="Active employee accounts" icon={UserRound} tone="blue" />
       <StatCard label="STUDENTS" value={dashboard?.student_count ?? "—"} change="Active student accounts" icon={Building2} tone="violet" />
-      <StatCard label="PRESENT TODAY" value={dashboard?.present_today ?? "—"} change="Verified attendance records" icon={Check} tone="mint" />
+      <StatCard label="PRESENT TODAY" value={dashboard?.present_today ?? "—"} change="Attendance records; method is labeled" icon={Check} tone="mint" />
       <StatCard label="ABSENT TODAY" value={dashboard?.absent_today ?? "—"} change="Confirmed after closing time" icon={Activity} tone="blue" />
       <StatCard label="LATE TODAY" value={dashboard?.late_today ?? "—"} change="After the configured grace period" icon={Clock3} tone="amber" />
       <StatCard label="ATTENDANCE RATE" value={`${dashboard?.attendance_percentage ?? 0}%`} change="Selected period · scheduled days" icon={CalendarDays} tone="violet" />
@@ -315,7 +389,7 @@ function Dashboard() {
         <select aria-label="Sort attendance records" value={recordSort} onChange={(event) => setRecordSort(event.target.value)}><option value="checked_in_at">Newest first</option><option value="full_name">Name A–Z</option></select>
       </div>
       {pageRecords.length ? <div className="table-scroll"><table><thead><tr><th>PERSON</th><th>DATE & TIME</th><th>STATUS</th><th>VERIFICATION</th><th>LOCATION</th></tr></thead><tbody>
-        {pageRecords.map((record) => <tr key={record.id}><td><div className="person-cell"><div className="table-avatar">{record.full_name?.[0]?.toUpperCase() || "U"}</div><span><b>{record.full_name || "Team member"}</b><small>{record.email || `Member #${record.user_id}`}</small></span></div></td><td>{formatOrgTime(record.checked_in_at, dashboard?.timezone)}</td><td><span className="role-pill">{record.day_status.replace("_", " ")}{record.late_minutes > 0 ? ` · ${record.late_minutes}m late` : ""}</span></td><td><span className="status-pill">{record.face_verified ? "Face" : "No face"} · {record.location_verified ? "GPS" : "No GPS"}</span></td><td>{record.site_name || `Location #${record.site_id}`}</td></tr>)}
+        {pageRecords.map((record) => <tr key={record.id}><td><div className="person-cell"><div className="table-avatar">{record.full_name?.[0]?.toUpperCase() || "U"}</div><span><b>{record.full_name || "Team member"}</b><small>{record.email || `Member #${record.user_id}`}</small></span></div></td><td>{formatOrgTime(record.checked_in_at, dashboard?.timezone)}</td><td><span className="role-pill">{record.record_source === "manual_exception" ? "Manual exception · " : ""}{record.day_status.replace("_", " ")}{record.late_minutes > 0 ? ` · ${record.late_minutes}m late` : ""}</span></td><td><span className="status-pill">{record.face_verified ? "Face" : "No face"} · {record.location_verified ? "GPS" : "No GPS"}</span></td><td>{record.site_name || `Location #${record.site_id}`}</td></tr>)}
       </tbody></table></div> : <EmptyState icon={CalendarDays} title="No matching attendance" body="Adjust the search, filters, or date range." />}
       {filteredRecords.length > 10 && <div className="pagination-bar"><span>Page {recordPage + 1} of {recordPageCount}</span><div><button className="secondary-btn" disabled={recordPage === 0} onClick={() => setRecordPage((page) => page - 1)}><ChevronLeft size={14} /> Previous</button><button className="secondary-btn" disabled={recordPage + 1 >= recordPageCount} onClick={() => setRecordPage((page) => page + 1)}>Next <ChevronRight size={14} /></button></div></div>}
     </section>
@@ -326,7 +400,7 @@ function Dashboard() {
       </section>
       <section className="panel recent-panel">
         <div className="panel-heading"><div><h2>Pending corrections</h2><p>{dashboard?.pending_correction_count || 0} request(s) awaiting review</p></div><Link to="/attendance" className="text-link">Review requests <ArrowRight size={14} /></Link></div>
-        {dashboard?.pending_corrections?.length ? <div className="pending-list">{dashboard.pending_corrections.map((request) => <div className="pending-item" key={request.id}><div><b>{request.full_name}</b><small>Record #{request.attendance_id} · {formatOrgTime(request.created_at, dashboard?.timezone)}</small><p>{request.reason}</p>{(request.requested_check_in || request.requested_check_out) && <p>Requested {request.requested_check_in ? `check-in ${formatOrgTime(request.requested_check_in, dashboard?.timezone)}` : ""}{request.requested_check_in && request.requested_check_out ? " · " : ""}{request.requested_check_out ? `check-out ${formatOrgTime(request.requested_check_out, dashboard?.timezone)}` : ""}</p>}<div className="correction-actions"><button className="table-action" disabled={reviewingCorrection === request.id} onClick={() => reviewDashboardCorrection(request.id, true)}>Approve</button><button className="table-action correction-reject" disabled={reviewingCorrection === request.id} onClick={() => reviewDashboardCorrection(request.id, false)}>Reject</button></div></div><span className="role-pill">Pending</span></div>)}</div> : <EmptyState icon={Check} title="All caught up" body="There are no pending correction requests." />}
+        {dashboard?.pending_corrections?.length ? <div className="pending-list">{dashboard.pending_corrections.map((request) => { const manual = request.request_type === "manual_exception"; return <div className="pending-item" key={request.id}><div><b>{request.full_name}</b><small>{manual ? `Manual exception · ${request.requested_work_date} · ${request.requested_site_name || `Location #${request.requested_site_id}`}` : `Record #${request.attendance_id}`} · {formatOrgTime(request.created_at, dashboard?.timezone)}</small><p>{request.reason}</p>{manual ? request.requested_check_in && <p>Claimed check-in {formatOrgTime(request.requested_check_in, dashboard?.timezone)} · face/location not verified</p> : (request.requested_check_in || request.requested_check_out) && <p>Requested {request.requested_check_in ? `check-in ${formatOrgTime(request.requested_check_in, dashboard?.timezone)}` : ""}{request.requested_check_in && request.requested_check_out ? " · " : ""}{request.requested_check_out ? `check-out ${formatOrgTime(request.requested_check_out, dashboard?.timezone)}` : ""}</p>}<div className="correction-actions"><button className="table-action" disabled={reviewingCorrection === request.id} onClick={() => reviewDashboardCorrection(request.id, true, request.request_type)}>Approve</button><button className="table-action correction-reject" disabled={reviewingCorrection === request.id} onClick={() => reviewDashboardCorrection(request.id, false, request.request_type)}>Reject</button></div></div><span className="role-pill">Pending</span></div>; })}</div> : <EmptyState icon={Check} title="All caught up" body="There are no pending attendance requests." />}
       </section>
     </div>
   </>;
@@ -446,6 +520,7 @@ export function Attendance({ user }) {
   const [calendarData, setCalendarData] = useState(null);
   const [corrections, setCorrections] = useState([]);
   const [correctionForm, setCorrectionForm] = useState({ attendance_id: "", reason: "", requested_check_in: "", requested_check_out: "" });
+  const [manualExceptionForm, setManualExceptionForm] = useState({ requested_work_date: "", requested_site_id: "", requested_check_in: "", reason: "" });
   const [position, setPosition] = useState(null);
   const [accuracy, setAccuracy] = useState(null);
   const [siteId, setSiteId] = useState("");
@@ -455,6 +530,17 @@ export function Attendance({ user }) {
   const [videoReady, setVideoReady] = useState(false);
   const [cameraStatus, setCameraStatus] = useState("off");
   const [faceEnrolled, setFaceEnrolled] = useState(false);
+  const [faceProfileLoading, setFaceProfileLoading] = useState(true);
+  const [faceProfileError, setFaceProfileError] = useState("");
+  const [faceDetectionStatus, setFaceDetectionStatus] = useState("idle");
+  const [faceVerificationStatus, setFaceVerificationStatus] = useState("idle");
+  const [faceApiStatus, setFaceApiStatus] = useState("Not requested");
+  const [livenessStatus, setLivenessStatus] = useState("idle");
+  const [locationStatus, setLocationStatus] = useState("idle");
+  const [captureStatus, setCaptureStatus] = useState("idle");
+  const [captureProgress, setCaptureProgress] = useState(0);
+  const [captureAttempts, setCaptureAttempts] = useState(0);
+  const [livenessDiagnostics, setLivenessDiagnostics] = useState(EMPTY_LIVENESS_DIAGNOSTICS);
   const [policy, setPolicy] = useState(null);
   const [consent, setConsent] = useState(false);
   const [livenessPrompt, setLivenessPrompt] = useState("");
@@ -466,6 +552,8 @@ export function Attendance({ user }) {
   const [personalDashboardError, setPersonalDashboardError] = useState("");
   const [personalDashboardLoading, setPersonalDashboardLoading] = useState(false);
   const videoRef = useRef(null); const streamRef = useRef(null);
+  const attendanceSubmissionRef = useRef(false);
+  const faceEnrollmentSubmissionRef = useRef(false);
   const loadPersonalDashboard = useCallback(async (params = {}) => {
     setPersonalDashboardLoading(true);
     try {
@@ -496,6 +584,29 @@ export function Attendance({ user }) {
       attendance_id: previous.attendance_id || String(recordResponse.data[0]?.id || ""),
     }));
   }, []);
+  const refreshFaceProfile = useCallback(async () => {
+    setFaceProfileLoading(true);
+    setFaceProfileError("");
+    try {
+      const { data } = await api.get("/auth/me");
+      setFaceEnrolled(data.face_enrolled === true);
+      setFaceProfileError("");
+      logAttendanceEvent("face_profile_status_loaded", {
+        enrolled: data.face_enrolled === true,
+        status: 200,
+      });
+    } catch (error) {
+      setFaceProfileError(apiErrorMessage(error, "Could not load face enrollment status."));
+      setMessage(apiErrorMessage(error, "Could not load face enrollment status."));
+      setMessageType("error");
+      logAttendanceEvent("face_profile_status_failed", {
+        status: error.response?.status,
+        code: apiErrorCode(error),
+      });
+    } finally {
+      setFaceProfileLoading(false);
+    }
+  }, []);
   async function changeCalendarMonth(offset) {
     if (!calendarData?.month) return;
     const [year, month] = calendarData.month.split("-").map(Number);
@@ -512,7 +623,7 @@ export function Attendance({ user }) {
   }
   useEffect(() => {
     api.get("/admin/sites").then(({ data }) => { const activeSites = data.filter((site) => site.is_active); setSites(activeSites); if (activeSites.length) setSiteId(String(activeSites[0].id)); }).catch(() => {});
-    api.get("/auth/me").then(({ data }) => setFaceEnrolled(data.face_enrolled)).catch(() => {});
+    refreshFaceProfile();
     api.get("/admin/policy").then(({ data }) => setPolicy(data)).catch(() => {});
     fetchRecords().catch(() => {});
     loadPersonalDashboard();
@@ -520,7 +631,7 @@ export function Attendance({ user }) {
       streamRef.current?.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     };
-  }, [fetchRecords, loadPersonalDashboard]);
+  }, [fetchRecords, loadPersonalDashboard, refreshFaceProfile]);
   async function applyPersonalDateRange(event) {
     event.preventDefault();
     await loadPersonalDashboard({
@@ -554,7 +665,12 @@ export function Attendance({ user }) {
     }
   }
   function stopCamera() {
-    streamRef.current?.getTracks().forEach((track) => track.stop());
+    const stream = streamRef.current;
+    logAttendanceEvent("camera_stopped");
+    stream?.getTracks().forEach((track) => {
+      track.onended = null;
+      track.stop();
+    });
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
     setVideoReady(false);
@@ -562,139 +678,500 @@ export function Attendance({ user }) {
     setLivenessPrompt("");
   }
   async function startCamera() {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraStatus("error");
-      setMessage("Camera access requires a supported browser and a secure page (HTTPS or localhost).");
-      setMessageType("error");
-      return;
-    }
     setCameraStatus("requesting");
     setMessage("");
+    logAttendanceEvent("camera_initialization_started");
+    let stream;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } } });
-      if (!videoRef.current) {
-        stream.getTracks().forEach((track) => track.stop());
-        throw new Error("Camera preview is unavailable. Reload the page and try again.");
-      }
+      stream = await requestCameraStream();
       streamRef.current = stream;
-      videoRef.current.srcObject = stream;
-      await videoRef.current.play();
+      const video = videoRef.current;
+      await attachCameraStream(video, stream);
+      if (streamRef.current !== stream) throw new Error("Camera preview was stopped before it became ready.");
+      stream.getVideoTracks().forEach((track) => {
+        track.onended = () => {
+          if (streamRef.current !== stream) return;
+          stopCamera();
+          setCameraStatus("error");
+          setMessage("The camera connection stopped. Turn the camera on and try again.");
+          setMessageType("error");
+        };
+      });
       setVideoReady(true);
       setCameraStatus("ready");
+      logAttendanceEvent("camera_ready", {
+        videoWidth: video.videoWidth,
+        videoHeight: video.videoHeight,
+      });
     } catch (error) {
-      streamRef.current?.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
-      if (videoRef.current) videoRef.current.srcObject = null;
+      stream?.getTracks().forEach((track) => {
+        track.onended = null;
+        track.stop();
+      });
+      if (streamRef.current === stream) streamRef.current = null;
+      if (videoRef.current?.srcObject === stream) videoRef.current.srcObject = null;
       setVideoReady(false);
       setCameraStatus("error");
-      const cameraErrors = {
-        NotAllowedError: "Camera access was denied. Allow camera permission and try again.",
-        SecurityError: "Camera access requires HTTPS or localhost.",
-        NotFoundError: "No camera was found. Connect a camera and try again.",
-        NotReadableError: "The camera is busy in another app. Close it and try again.",
-      };
-      setMessage(cameraErrors[error?.name] || error?.message || "Could not start the camera.");
+      setMessage(cameraErrorMessage(error));
       setMessageType("error");
+      logAttendanceEvent("camera_initialization_failed", {
+        code: cameraErrorCode(error),
+      });
     }
   }
   function getLocation() {
     return new Promise((resolve, reject) => {
-      if (!navigator.geolocation) return reject(new Error("Location access requires a supported browser and a secure page (HTTPS or localhost)."));
+      if (!navigator.geolocation) {
+        const error = new Error("Location access requires a supported browser and a secure page (HTTPS or localhost).");
+        error.code = "LOCATION_UNAVAILABLE";
+        return reject(error);
+      }
       navigator.geolocation.getCurrentPosition(
         (value) => resolve({ latitude: value.coords.latitude, longitude: value.coords.longitude, accuracy: value.coords.accuracy }),
         (error) => {
           const locationErrors = {
-            1: "Location access was denied. Allow location permission and try again.",
-            2: "Your location could not be determined. Check device location services and try again.",
-            3: "The location request timed out. Move to a place with a clearer GPS signal and try again.",
+            1: ["LOCATION_PERMISSION_DENIED", "Location access was denied. Allow location permission and try again."],
+            2: ["LOCATION_UNAVAILABLE", "Your location could not be determined. Check device location services and try again."],
+            3: ["LOCATION_TIMEOUT", "The location request timed out. Move to a place with a clearer GPS signal and try again."],
           };
-          reject(new Error(locationErrors[error.code] || "Could not obtain your location. Check location permission and try again."));
+          const [code, message] = locationErrors[error.code] || [
+            "LOCATION_UNAVAILABLE",
+            "Could not obtain your location. Check location permission and try again.",
+          ];
+          const locationError = new Error(message);
+          locationError.code = code;
+          reject(locationError);
         },
         { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 },
       );
     });
   }
+  function markVerificationFailure(error, stage) {
+    const code = apiErrorCode(error);
+    const status = error.response?.status;
+    const serverDiagnostics = error.response?.data?.detail?.diagnostics;
+    if (serverDiagnostics && typeof serverDiagnostics === "object") {
+      setLivenessDiagnostics((previous) => ({
+        ...previous,
+        ...serverDiagnostics,
+        frames_received: serverDiagnostics.frames_received
+          ?? (error.response ? previous.frames_captured : previous.frames_received),
+      }));
+    } else if (error.response) {
+      setLivenessDiagnostics((previous) => ({
+        ...previous,
+        frames_received: previous.frames_captured,
+      }));
+    }
+    const locationCodes = new Set([
+      "GPS_LOCATION_REQUIRED",
+      "GPS_COORDINATES_INVALID",
+      "GPS_ACCURACY_INSUFFICIENT",
+      "OUTSIDE_GEOFENCE",
+      "LOCATION_PERMISSION_DENIED",
+      "LOCATION_UNAVAILABLE",
+      "LOCATION_TIMEOUT",
+      "LOCATION_VERIFICATION_RESPONSE_INVALID",
+    ]);
+    const detectionCodes = new Set([
+      "INVALID_IMAGE",
+      "INVALID_IMAGE_FORMAT",
+      "IMAGE_DIMENSIONS_INVALID",
+      "IMAGE_TOO_DARK",
+      "IMAGE_OVEREXPOSED",
+      "IMAGE_BLURRY",
+      "NO_FACE_DETECTED",
+      "MULTIPLE_FACES_DETECTED",
+      "FACE_PARTIALLY_OUT_OF_FRAME",
+      "FACE_TOO_FAR",
+      "FACE_QUALITY_TOO_LOW",
+      "FACE_DETECTION_RESULT_INVALID",
+      "FACE_DETECTION_FAILED",
+    ]);
+    const livenessCodes = new Set([
+      "LIVENESS_REPLAYED_FRAMES",
+      "BLINK_CHALLENGE_FAILED",
+      "HEAD_TURN_CHALLENGE_FAILED",
+    ]);
+
+    if (locationCodes.has(code) || (stage === "location" && !code)) {
+      setLocationStatus("failed");
+    }
+    if (stage === "preflight" || stage === "enrollment") {
+      if (
+        serverDiagnostics?.face_detection_status === "passed"
+        || ["FACE_MISMATCH", "SPOOF_SUSPECTED", "BLINK_CHALLENGE_FAILED", "HEAD_TURN_CHALLENGE_FAILED"].includes(code)
+      ) {
+        setFaceDetectionStatus("verified");
+      } else if (code === "NO_FACE_DETECTED") {
+        setFaceDetectionStatus("not_detected");
+      } else if (code === "MULTIPLE_FACES_DETECTED") {
+        setFaceDetectionStatus("multiple_faces");
+      } else if (code === "FACE_MODEL_UNAVAILABLE" || code === "LIVENESS_MODEL_UNAVAILABLE") {
+        setFaceDetectionStatus("unavailable");
+      } else if (detectionCodes.has(code)) {
+        setFaceDetectionStatus("failed");
+      } else {
+        setFaceDetectionStatus("inconclusive");
+      }
+      setFaceApiStatus(status ? `HTTP ${status}` : "No response");
+    }
+    if (code === "FACE_PROFILE_REQUIRED") setFaceEnrolled(false);
+    if (code === "FACE_PROFILE_EXISTS") setFaceEnrolled(true);
+    if (detectionCodes.has(code)) {
+      setFaceDetectionStatus("failed");
+      setFaceVerificationStatus("failed");
+      if (stage === "preflight" || stage === "enrollment") setLivenessStatus("inconclusive");
+    } else if (code === "FACE_MISMATCH") {
+      setFaceDetectionStatus("verified");
+      setFaceVerificationStatus("failed");
+      setLivenessStatus("verified");
+    } else if (code === "SPOOF_SUSPECTED") {
+      setLivenessStatus("inconclusive");
+      setFaceVerificationStatus("inconclusive");
+    } else if (code === "LIVENESS_MODEL_UNAVAILABLE" || livenessCodes.has(code)) {
+      setLivenessStatus(status === 403 || livenessCodes.has(code) ? "failed" : "inconclusive");
+      setFaceVerificationStatus("inconclusive");
+    } else if (code?.startsWith("LIVENESS_") || status === 422 || status === 503) {
+      setLivenessStatus("inconclusive");
+      setFaceVerificationStatus("inconclusive");
+    } else if (stage === "enrollment") {
+      setLivenessStatus("inconclusive");
+    } else if (!locationCodes.has(code) && (stage === "preflight" || stage === "submit")) {
+      setFaceVerificationStatus("failed");
+      if (stage === "preflight") setLivenessStatus("inconclusive");
+    }
+    const failureCode = apiErrorCode(error) || error.code || "";
+    if (
+      stage === "capture"
+      || (typeof failureCode === "string" && (
+        failureCode.startsWith("CAMERA_")
+        || failureCode.startsWith("VIDEO_")
+      ))
+      || failureCode === "IMAGE_CAPTURE_FAILED"
+    ) {
+      setCaptureStatus("failed");
+      setFaceDetectionStatus("inconclusive");
+      setFaceVerificationStatus("inconclusive");
+      setLivenessStatus("inconclusive");
+    }
+    setLivenessPrompt("");
+    logAttendanceEvent("verification_failed", {
+      stage,
+      status,
+      code,
+      framesUploaded: serverDiagnostics?.frames_received,
+      framesDecoded: serverDiagnostics?.frames_decoded,
+      framesWithFace: serverDiagnostics?.frames_with_face,
+    });
+  }
+
   async function submitAttendance(event) {
-    event.preventDefault(); setBusy(true); setMessage("");
+    event.preventDefault();
+    if (attendanceSubmissionRef.current) {
+      logAttendanceEvent("duplicate_attendance_submission_ignored");
+      return;
+    }
+    attendanceSubmissionRef.current = true;
+    setBusy(true);
+    setMessage("");
+    setCaptureProgress(0);
+    setCaptureAttempts(0);
+    setCaptureStatus("idle");
+    setFaceDetectionStatus("idle");
+    setFaceVerificationStatus("idle");
+    setFaceApiStatus("Not requested");
+    setLivenessStatus("idle");
+    setLocationStatus("idle");
+    setPosition(null);
+    setAccuracy(null);
+    const checkingOut = Boolean(todayRecord);
+    const operation = checkingOut ? "check_out" : "check_in";
+    let stage = "preparation";
     try {
       if (!policy) throw new Error("Attendance policy is still loading. Please try again.");
+      if (policy.require_face && faceProfileLoading) throw new Error("Checking your face enrollment status. Please wait.");
+      if (policy.require_face && faceProfileError) throw new Error("Retry loading your face profile before attendance.");
+      if (policy.require_face && !faceEnrolled) throw new Error("Enroll your face before checking in.");
+      if (policy.require_face && !videoReady) throw new Error("Start the camera before checking in.");
+
+      let faceVerificationToken;
+      if (policy.require_face) {
+        stage = "capture";
+        const challenge = await captureLiveness();
+        stage = "preflight";
+        setFaceDetectionStatus("detecting");
+        setFaceVerificationStatus("verifying");
+        setLivenessStatus("verifying");
+        setFaceApiStatus("Request in progress");
+        setLivenessDiagnostics((previous) => ({
+          ...previous,
+          face_detection_status: "processing",
+          face_landmark_model_status: "loading",
+          retinaface_model_status: "loading",
+          anti_spoof_model_status: "loading",
+        }));
+        setLivenessPrompt("Detecting face and verifying liveness...");
+        const verificationForm = new FormData();
+        verificationForm.append("challenge_id", challenge.challenge_id);
+        verificationForm.append("operation", operation);
+        challenge.frames.forEach((frame) => verificationForm.append("frames", frame, "challenge.jpg"));
+        logAttendanceEvent("face_preflight_request_started", { operation });
+        const verificationResponse = await api.post("/attendance/verify-face", verificationForm);
+        setFaceApiStatus(`HTTP ${verificationResponse.status}`);
+        setLivenessDiagnostics((previous) => ({
+          ...previous,
+          frames_received: challenge.frames.length,
+          ...(verificationResponse.data?.diagnostics || {}),
+        }));
+        logAttendanceEvent("face_preflight_response_received", {
+          operation,
+          status: verificationResponse.status,
+          faceVerified: verificationResponse.data?.face_verified === true,
+          livenessVerified: verificationResponse.data?.liveness_verified === true,
+          diagnostics: verificationResponse.data?.diagnostics,
+        });
+        if (
+          verificationResponse.data?.face_verified !== true
+          || verificationResponse.data?.liveness_verified !== true
+          || typeof verificationResponse.data?.verification_token !== "string"
+          || !verificationResponse.data.verification_token
+        ) {
+          const error = new Error("The server did not confirm face and liveness verification.");
+          error.code = "FACE_VERIFICATION_RESPONSE_INVALID";
+          throw error;
+        }
+        faceVerificationToken = verificationResponse.data.verification_token;
+        setFaceDetectionStatus("verified");
+        setFaceVerificationStatus("verified");
+        setLivenessStatus("verified");
+        setLivenessPrompt("");
+      }
+
       const form = new FormData();
       if (policy.require_location) {
-        const coords = await getLocation(); setPosition([coords.latitude, coords.longitude]); setAccuracy(coords.accuracy);
-        form.append("latitude", String(coords.latitude)); form.append("longitude", String(coords.longitude));
+        stage = "location";
+        setLocationStatus("requesting");
+        logAttendanceEvent("location_permission_request_started");
+        const coords = await getLocation();
+        setPosition([coords.latitude, coords.longitude]);
+        setAccuracy(coords.accuracy);
+        form.append("latitude", String(coords.latitude));
+        form.append("longitude", String(coords.longitude));
         form.append("accuracy_meters", String(coords.accuracy));
+        setLocationStatus("verifying");
+      }
+      if (faceVerificationToken) {
+        form.append("face_verification_token", faceVerificationToken);
+      }
+      if (!checkingOut) form.append("site_id", siteId);
+      stage = "submit";
+      const endpoint = checkingOut ? "/attendance/check-out" : "/attendance/check-in";
+      logAttendanceEvent("attendance_request_started", { operation });
+      const attendanceResponse = await api.post(endpoint, form);
+      const locationVerified = checkingOut
+        ? attendanceResponse.data?.check_out_location_verified === true
+        : attendanceResponse.data?.location_verified === true;
+      logAttendanceEvent("attendance_response_received", {
+        operation,
+        status: attendanceResponse.status,
+        faceVerified: attendanceResponse.data?.face_verified === true,
+        locationVerified,
+      });
+      if (policy.require_face && attendanceResponse.data?.face_verified !== true) {
+        const error = new Error("The server did not confirm face verification for this attendance request.");
+        error.code = "FACE_VERIFICATION_RESPONSE_INVALID";
+        throw error;
+      }
+      if (policy.require_location && !locationVerified) {
+        const error = new Error("The server did not confirm location verification for this attendance request.");
+        error.code = "LOCATION_VERIFICATION_RESPONSE_INVALID";
+        throw error;
       }
       if (policy.require_face) {
-        if (!videoReady) throw new Error("Start the camera before checking in.");
-        const challenge = await captureLiveness();
-        form.append("challenge_id", challenge.challenge_id);
-        challenge.frames.forEach((frame) => form.append("frames", frame, "challenge.jpg"));
+        setFaceDetectionStatus("verified");
+        setFaceVerificationStatus("verified");
+        setLivenessStatus("verified");
       }
-      const checkingOut = Boolean(todayRecord);
-      if (!checkingOut) form.append("site_id", siteId);
-      await api.post(checkingOut ? "/attendance/check-out" : "/attendance/check-in", form);
-      setMessage(checkingOut ? "Check-out verified and recorded." : "Check-in verified and recorded.");
+      setLocationStatus(policy.require_location ? "verified" : "optional");
+      setMessage("Attendance marked successfully.");
       setMessageType("success");
-      await Promise.all([fetchRecords(), loadPersonalDashboard({
-        start_date: personalDashboard?.range_start,
-        end_date: personalDashboard?.range_end,
-      })]);
+      try {
+        await Promise.all([fetchRecords(), loadPersonalDashboard({
+          start_date: personalDashboard?.range_start,
+          end_date: personalDashboard?.range_end,
+        })]);
+      } catch (error) {
+        logAttendanceEvent("attendance_refresh_failed", { status: error.response?.status });
+      }
     } catch (err) {
-      setMessage(err.response?.data?.detail || err.message || "Unable to verify this check-in."); setMessageType("error");
-    } finally { setBusy(false); }
+      markVerificationFailure(err, stage);
+      setMessage(apiErrorMessage(err, "Unable to verify this check-in."));
+      setMessageType("error");
+    } finally {
+      attendanceSubmissionRef.current = false;
+      setBusy(false);
+    }
   }
-  async function captureImage() {
-    if (!videoRef.current?.videoWidth) throw new Error("Wait for the camera preview to become ready.");
-    const canvas = document.createElement("canvas");
-    canvas.width = videoRef.current.videoWidth; canvas.height = videoRef.current.videoHeight;
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("The browser could not prepare a camera frame.");
-    context.drawImage(videoRef.current, 0, 0);
-    const image = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.88));
-    if (!image) throw new Error("Could not capture an image from the camera.");
-    return image;
-  }
+
   const delay = (milliseconds) => new Promise((resolve) => window.setTimeout(resolve, milliseconds));
   async function captureLiveness() {
-    const { data: challenge } = await api.post("/attendance/liveness/challenge");
-    if (
-      !challenge?.challenge_id
-      || !Array.isArray(challenge.actions)
-      || challenge.actions.length !== 2
-      || challenge.actions.some((step) => !step?.prompt)
-    ) {
-      throw new Error("The server returned an invalid liveness challenge. Please try again.");
-    }
-    const capturedFrames = [];
+    setCaptureProgress(0);
+    setCaptureAttempts(0);
+    setCaptureStatus("capturing");
+    setLivenessStatus("capturing");
+    setLivenessDiagnostics({ ...EMPTY_LIVENESS_DIAGNOSTICS });
+    logAttendanceEvent("liveness_challenge_request_started");
     try {
+      const challengeResponse = await api.post("/attendance/liveness/challenge");
+      const challenge = challengeResponse.data;
+      logAttendanceEvent("liveness_challenge_received", { status: challengeResponse.status });
+      if (
+        !challenge?.challenge_id
+        || !Array.isArray(challenge.actions)
+        || challenge.actions.length !== 2
+        || challenge.actions.some((step) => !step?.prompt)
+      ) {
+        const error = new Error("The server returned an invalid liveness challenge. Please try again.");
+        error.code = "LIVENESS_CHALLENGE_INVALID";
+        throw error;
+      }
+      const capturedFrames = [];
       for (const [index, step] of challenge.actions.entries()) {
-        setLivenessPrompt(`Step ${index + 1} of ${challenge.actions.length}: ${step.prompt}`);
-        await delay(800);
-        for (let frame = 0; frame < 8; frame += 1) {
-          capturedFrames.push(await captureImage());
-          await delay(300);
+        const prompt = `Step ${index + 1} of ${challenge.actions.length}: ${step.prompt}`;
+        setLivenessPrompt(`${prompt} · Get ready.`);
+        await delay(350);
+        for (const countdown of [3, 2, 1]) {
+          setLivenessPrompt(`${prompt} · Starting in ${countdown}...`);
+          await delay(350);
+        }
+        for (let frame = 0; frame < LIVENESS_FRAMES_PER_ACTION; frame += 1) {
+          const captureInstruction = step.action === "blink"
+            ? frame < 3
+              ? "Keep both eyes open"
+              : frame < 9
+                ? "Blink once now, then reopen"
+                : "Keep both eyes open"
+            : frame < 2
+              ? "Face the camera directly"
+              : frame < 9
+                ? "Turn your head clearly to one side"
+                : "Face the camera directly again";
+          setLivenessPrompt(
+            `Step ${index + 1} of ${challenge.actions.length}: ${captureInstruction} · Capturing frame ${frame + 1} of ${LIVENESS_FRAMES_PER_ACTION}`,
+          );
+          setCaptureAttempts(capturedFrames.length + 1);
+          setLivenessDiagnostics((previous) => ({
+            ...previous,
+            frames_attempted: capturedFrames.length + 1,
+          }));
+          try {
+            const image = await captureCameraFrame(videoRef.current);
+            capturedFrames.push(image);
+            setCaptureProgress(capturedFrames.length);
+            setLivenessDiagnostics((previous) => ({
+              ...previous,
+              frames_captured: capturedFrames.length,
+            }));
+            logAttendanceEvent("camera_frame_captured", {
+              frame: capturedFrames.length,
+              totalFrames: LIVENESS_TOTAL_FRAMES,
+              videoWidth: videoRef.current?.videoWidth,
+              videoHeight: videoRef.current?.videoHeight,
+              blobSizeBytes: image.size,
+              mimeType: image.type,
+            });
+          } catch (error) {
+            logAttendanceEvent("camera_frame_capture_failed", {
+              frame: capturedFrames.length + 1,
+              code: cameraErrorCode(error),
+            });
+            throw error;
+          }
+          await delay(step.action === "blink" ? 100 : 150);
         }
       }
+      setCaptureStatus("captured");
       return { challenge_id: challenge.challenge_id, frames: capturedFrames };
+    } catch (error) {
+      setCaptureStatus("failed");
+      setLivenessStatus("inconclusive");
+      logAttendanceEvent("liveness_challenge_failed", {
+        status: error.response?.status,
+        code: apiErrorCode(error)
+          || error.code
+          || (error.response ? "LIVENESS_CHALLENGE_REQUEST_FAILED" : cameraErrorCode(error)),
+      });
+      throw error;
     } finally {
       setLivenessPrompt("");
     }
   }
   async function enrollFace() {
+    if (faceEnrollmentSubmissionRef.current || attendanceSubmissionRef.current) return;
+    faceEnrollmentSubmissionRef.current = true;
     setBusy(true); setMessage("");
+    setCaptureProgress(0);
+    setCaptureAttempts(0);
+    setCaptureStatus("idle");
+    setFaceApiStatus("Not requested");
     try {
+      if (faceProfileLoading) throw new Error("Checking your face enrollment status. Please wait.");
+      if (faceProfileError) throw new Error("Retry loading your face profile before enrolling.");
+      if (faceEnrolled) throw new Error("Your face profile is already enrolled.");
       if (!videoReady) throw new Error("Enable your camera before enrolling.");
       if (!consent) throw new Error("Agree to biometric processing before enrollment.");
+      setFaceDetectionStatus("detecting");
+      setFaceVerificationStatus("not_applicable");
       const challenge = await captureLiveness();
+      setFaceDetectionStatus("detecting");
+      setLivenessStatus("verifying");
+      setFaceApiStatus("Request in progress");
+      setLivenessDiagnostics((previous) => ({
+        ...previous,
+        face_detection_status: "processing",
+        face_landmark_model_status: "loading",
+        retinaface_model_status: "loading",
+        anti_spoof_model_status: "loading",
+      }));
+      setLivenessPrompt("Detecting face and verifying liveness...");
       const form = new FormData();
       form.append("challenge_id", challenge.challenge_id);
       form.append("consent", "true");
       challenge.frames.forEach((frame) => form.append("frames", frame, "enrollment.jpg"));
-      await api.post("/attendance/enroll", form);
-      setFaceEnrolled(true); setMessage("Face profile enrolled securely."); setMessageType("success");
+      logAttendanceEvent("face_enrollment_request_started", { frameCount: challenge.frames.length });
+      const response = await api.post("/attendance/enroll", form);
+      setFaceApiStatus(`HTTP ${response.status}`);
+      if (response.data?.face_enrolled !== true) {
+        const error = new Error("The server did not confirm that your face profile was saved.");
+        error.code = "FACE_ENROLLMENT_RESPONSE_INVALID";
+        throw error;
+      }
+      setLivenessDiagnostics((previous) => ({
+        ...previous,
+        frames_received: challenge.frames.length,
+        ...(response.data?.diagnostics || {}),
+      }));
+      logAttendanceEvent("face_enrollment_response_received", {
+        status: response.status,
+        diagnostics: response.data?.diagnostics,
+      });
+      setFaceEnrolled(true);
+      setFaceProfileError("");
+      setFaceDetectionStatus("verified");
+      setLivenessStatus("verified");
+      setLivenessPrompt("");
+      setMessage("Face profile enrolled successfully.");
+      setMessageType("success");
     } catch (err) {
-      setMessage(err.response?.data?.detail || err.message || "Face enrollment failed."); setMessageType("error");
-    } finally { setLivenessPrompt(""); setBusy(false); }
+      markVerificationFailure(err, "enrollment");
+      setMessage(apiErrorMessage(err, "Face enrollment failed."));
+      setMessageType("error");
+    } finally {
+      faceEnrollmentSubmissionRef.current = false;
+      setLivenessPrompt("");
+      setBusy(false);
+    }
   }
   async function deleteFaceProfile() {
     if (!window.confirm("Remove your encrypted face profile? You will need to enroll again before your next face-verified check-in.")) return;
@@ -722,11 +1199,33 @@ export function Attendance({ user }) {
       setMessage(err.response?.data?.detail || "Could not submit correction request."); setMessageType("error");
     } finally { setBusy(false); }
   }
-  async function reviewCorrection(requestId, approve) {
+  async function submitManualException(event) {
+    event.preventDefault(); setBusy(true); setMessage("");
+    try {
+      await api.post("/attendance/manual-exceptions", {
+        requested_work_date: manualExceptionForm.requested_work_date,
+        requested_site_id: Number(manualExceptionForm.requested_site_id),
+        requested_check_in: manualExceptionForm.requested_check_in,
+        reason: manualExceptionForm.reason,
+      });
+      setMessage("Manual attendance review request submitted. Attendance remains unrecorded until an authorized reviewer approves it.");
+      setMessageType("success");
+      setManualExceptionForm({ ...manualExceptionForm, reason: "" });
+      await fetchRecords();
+    } catch (err) {
+      setMessage(err.response?.data?.detail || "Could not submit the manual attendance review request.");
+      setMessageType("error");
+    } finally { setBusy(false); }
+  }
+  async function reviewCorrection(requestId, approve, requestType = "correction") {
+    if (approve && requestType === "manual_exception" && !window.confirm("Approve this manual attendance exception? This creates a clearly labeled attendance record without face or location verification.")) return;
     setMessage("");
     try {
-      await api.post(`/attendance/corrections/${requestId}/review`, { approve });
-      setMessage(`Correction request ${approve ? "approved" : "rejected"}.`); setMessageType("success");
+      const { data } = await api.post(`/attendance/corrections/${requestId}/review`, { approve });
+      setMessage(requestType === "manual_exception" && approve
+        ? `Manual exception approved. Attendance record #${data.attendance_id} was created without face or location verification.`
+        : `${requestType === "manual_exception" ? "Manual attendance request" : "Correction request"} ${approve ? "approved" : "rejected"}.`);
+      setMessageType("success");
       await fetchRecords();
     } catch (err) {
       setMessage(err.response?.data?.detail || "Could not review correction request."); setMessageType("error");
@@ -802,29 +1301,73 @@ export function Attendance({ user }) {
       <section className="panel personal-records-panel">
         <div className="panel-heading"><div><h2>Your attendance records</h2><p>{personalDashboard?.records?.length ?? 0} records in the selected date range</p></div></div>
         {personalDashboard?.records?.length ? <div className="table-scroll"><table><thead><tr><th>DATE & TIME</th><th>STATUS</th><th>HOURS</th><th>VERIFICATION</th><th>LOCATION</th></tr></thead><tbody>
-          {personalDashboard.records.map((record) => <tr key={record.id}><td>{formatOrgTime(record.checked_in_at, personalDashboard.timezone)}</td><td><span className="role-pill">{record.day_status.replace("_", " ")}{record.late_minutes > 0 ? ` · ${record.late_minutes}m late` : ""}</span></td><td>{record.worked_minutes === null ? "—" : `${(record.worked_minutes / 60).toFixed(1)} h`}</td><td><span className="status-pill">{record.face_verified ? "Face" : "No face"} · {record.location_verified ? "GPS" : "No GPS"}</span></td><td>{record.site_name || "—"}</td></tr>)}
+          {personalDashboard.records.map((record) => <tr key={record.id}><td>{formatOrgTime(record.checked_in_at, personalDashboard.timezone)}</td><td><span className="role-pill">{record.record_source === "manual_exception" ? "Manual exception · " : ""}{record.day_status.replace("_", " ")}{record.late_minutes > 0 ? ` · ${record.late_minutes}m late` : ""}</span></td><td>{record.worked_minutes === null ? "—" : `${(record.worked_minutes / 60).toFixed(1)} h`}</td><td><span className="status-pill">{record.face_verified ? "Face" : "No face"} · {record.location_verified ? "GPS" : "No GPS"}</span></td><td>{record.site_name || "—"}</td></tr>)}
         </tbody></table></div> : <EmptyState icon={CalendarDays} title={personalDashboardLoading ? "Loading attendance" : "No matching attendance"} body={personalDashboardLoading ? "Your live attendance data is loading." : "Choose another date range or record your first check-in."} />}
       </section>
     </section>
     <div className="attendance-layout">
       <section className="panel checkin-card">
-        <div className="panel-heading"><div><h2>{todayRecord ? todayRecord.checked_out_at ? "Attendance complete" : "Secure check-out" : "Secure check-in"}</h2><p>{todayRecord?.checked_out_at ? "Your check-in and check-out have both been recorded." : "Complete the verification checks required by your attendance policy."}</p></div><span className={`live-badge ${videoReady ? "camera-live" : ""}`}><span className="live-dot" /> {videoReady ? "CAMERA READY" : "CAMERA OFF"}</span></div>
-        <div className="camera-frame"><video ref={videoRef} className={videoReady ? "video-active" : "video-hidden"} autoPlay muted playsInline aria-label="Live face camera preview" />{!videoReady && <div className="camera-placeholder" role="status"><div><Camera size={22} /></div><b>{cameraStatus === "requesting" ? "Requesting camera access" : "Camera is off"}</b><span>{cameraStatus === "requesting" ? "Allow camera permission in your browser." : policy?.require_face ? "Turn on your camera when you are ready to enroll or verify." : "Face verification is not required by your policy."}</span></div>}<div className="camera-corners" /></div>
+        <div className="panel-heading"><div><h2>{todayRecord ? todayRecord.checked_out_at ? "Attendance complete" : "Secure check-out" : "Secure check-in"}</h2><p>{todayRecord?.checked_out_at ? "Your check-in and check-out have both been recorded." : "Complete the verification checks required by your attendance policy."}</p></div><span className={`live-badge ${videoReady ? "camera-live" : ""}`}><span className="live-dot" /> {videoReady ? "CAMERA READY" : cameraStatus === "requesting" ? "CAMERA STARTING" : "CAMERA OFF"}</span></div>
+        <div className="camera-frame"><video ref={videoRef} className={videoReady ? "video-active" : "video-hidden"} autoPlay muted playsInline aria-label="Live face camera preview" />{!videoReady && <div className="camera-placeholder" role="status"><div><Camera size={22} /></div><b>{cameraStatus === "requesting" ? "Camera is starting..." : cameraStatus === "error" ? "Camera unavailable" : "Camera is off"}</b><span>{cameraStatus === "requesting" ? "Allow camera permission in your browser." : cameraStatus === "error" ? "Check camera permission or device, then retry." : policy?.require_face ? "Turn on your camera when you are ready to enroll or verify." : "Face verification is not required by your policy."}</span></div>}{videoReady && <div className="camera-position-hint" aria-hidden="true">Position your face inside the frame</div>}<div className="camera-corners" /></div>
         {videoReady && <div className="camera-privacy-note" role="status"><span className="live-dot" /> Camera preview is active. Frames are sent only during enrollment or an explicit attendance action.</div>}
+        {videoReady && policy?.require_face && <div className="liveness-instructions">Look directly at the camera and keep both eyes open. Wait for the blink instruction, blink naturally once, then follow the head-turn prompt.</div>}
         {livenessPrompt && <div className="liveness-prompt" role="status"><span className="live-dot" /> {livenessPrompt}</div>}
-        {policy?.require_face && <><button type="button" className="secondary-btn camera-button" onClick={videoReady ? stopCamera : startCamera} disabled={busy || cameraStatus === "requesting"}><Camera size={16} /> {videoReady ? "Turn camera off" : cameraStatus === "requesting" ? "Waiting for permission..." : "Enable camera"}</button>
-        {!faceEnrolled && <><label className="consent-label"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /> I consent to FaceTrack processing brief camera frames in memory to create an encrypted face template for attendance. Raw frames are not retained, and I can withdraw consent by removing my profile. Webcam liveness checks are heuristic and cannot prevent every spoofing attempt.</label>
-        <button type="button" className="enroll-button" onClick={enrollFace} disabled={busy || !videoReady || !consent}><Fingerprint size={15} /> Enroll face profile</button></>}
-        {faceEnrolled && <><div className="face-enrolled-note" role="status"><Fingerprint size={15} /> Encrypted face profile enrolled</div><button type="button" className="enroll-button remove-face-button" onClick={deleteFaceProfile} disabled={busy}>Remove face profile and withdraw consent</button></>}</>}
+        {captureStatus !== "idle" && <div className="capture-progress" aria-live="polite"><div><b>{captureStatus === "capturing" ? "Capturing image..." : captureStatus === "captured" ? "Images captured" : "Capture failed"}</b><span>{captureAttempts} attempted · {captureProgress} JPEG frames captured / {LIVENESS_TOTAL_FRAMES}</span></div><progress value={captureProgress} max={LIVENESS_TOTAL_FRAMES} aria-label="JPEG camera capture progress" /></div>}
+        {import.meta.env.DEV && policy?.require_face && <details className="face-diagnostics">
+          <summary>Face diagnostics (development)</summary>
+          <dl>
+            <div><dt>Camera stream</dt><dd>{videoReady ? "Ready" : cameraStatus}</dd></div>
+            <div><dt>Video dimensions</dt><dd>{videoRef.current?.videoWidth || 0} × {videoRef.current?.videoHeight || 0}</dd></div>
+            <div><dt>Frames attempted</dt><dd>{livenessDiagnostics.frames_attempted}</dd></div>
+            <div><dt>JPEG frames captured</dt><dd>{livenessDiagnostics.frames_captured}</dd></div>
+            <div><dt>Frames uploaded</dt><dd>{livenessDiagnostics.frames_received}</dd></div>
+            <div><dt>Frames decoded</dt><dd>{livenessDiagnostics.frames_decoded}</dd></div>
+            <div><dt>Frames with one detected face</dt><dd>{livenessDiagnostics.frames_with_face}</dd></div>
+            <div><dt>Face detector</dt><dd>{livenessDiagnostics.face_detector || "MediaPipe Face Mesh"}</dd></div>
+            <div><dt>Face landmark detector</dt><dd>{livenessDiagnostics.face_landmark_detector || "Pending"}</dd></div>
+            <div><dt>Landmark model status</dt><dd>{livenessDiagnostics.face_landmark_model_status || "Pending"}</dd></div>
+            <div><dt>Identity detector</dt><dd>{livenessDiagnostics.identity_detector || "RetinaFace"}</dd></div>
+            <div><dt>Identity model status</dt><dd>{livenessDiagnostics.retinaface_model_status || "Pending"}</dd></div>
+            <div><dt>Anti-spoof detector</dt><dd>{livenessDiagnostics.anti_spoof_detector || "DeepFace FasNet"}</dd></div>
+            <div><dt>Anti-spoof model status</dt><dd>{livenessDiagnostics.anti_spoof_model_status || "Pending"}</dd></div>
+            <div><dt>Face detection status</dt><dd>{livenessDiagnostics.face_detection_status || "Pending"}</dd></div>
+            <div><dt>Face detector confidence</dt><dd>{typeof livenessDiagnostics.face_detection_confidence === "number" ? livenessDiagnostics.face_detection_confidence.toFixed(3) : "Pending"}</dd></div>
+            <div><dt>Face quality</dt><dd>{livenessDiagnostics.face_quality_passed ? "Passed" : livenessDiagnostics.frames_received ? "Not passed" : "Pending"}</dd></div>
+            <div><dt>Left eye landmarks</dt><dd>{livenessDiagnostics.left_eye_landmarks_found ? "Detected" : livenessDiagnostics.frames_decoded ? "Not detected" : "Pending"}</dd></div>
+            <div><dt>Right eye landmarks</dt><dd>{livenessDiagnostics.right_eye_landmarks_found ? "Detected" : livenessDiagnostics.frames_decoded ? "Not detected" : "Pending"}</dd></div>
+            <div><dt>Latest left / right EAR</dt><dd>{typeof livenessDiagnostics.left_eye_ear_latest === "number" && typeof livenessDiagnostics.right_eye_ear_latest === "number" ? `${livenessDiagnostics.left_eye_ear_latest.toFixed(3)} / ${livenessDiagnostics.right_eye_ear_latest.toFixed(3)}` : "Pending"}</dd></div>
+            <div><dt>EAR baseline / minimum</dt><dd>{typeof livenessDiagnostics.ear_baseline === "number" && typeof livenessDiagnostics.ear_minimum === "number" ? `${livenessDiagnostics.ear_baseline.toFixed(3)} / ${livenessDiagnostics.ear_minimum.toFixed(3)}` : "Pending"}</dd></div>
+            <div><dt>Blink challenge</dt><dd>{livenessDiagnostics.blink_detected === true ? "Passed" : livenessDiagnostics.blink_detected === false && livenessDiagnostics.frames_received ? "Not detected" : "Pending"}</dd></div>
+            <div><dt>Face enrollment</dt><dd>{faceEnrolled ? "Enrolled" : "Enrollment required"}</dd></div>
+            <div><dt>Face API response</dt><dd>{faceApiStatus}</dd></div>
+            <div><dt>Processing time</dt><dd>{typeof livenessDiagnostics.processing_ms === "number" ? `${livenessDiagnostics.processing_ms.toFixed(0)} ms` : "Pending"}</dd></div>
+          </dl>
+        </details>}
+        {policy?.require_face && <>
+          <div className="attendance-verification-status" aria-live="polite">
+            <div><b>Camera</b><span data-state={videoReady ? "verified" : cameraStatus === "error" ? "failed" : cameraStatus}>{videoReady ? "Camera is ready." : cameraStatus === "requesting" ? "Camera is starting..." : cameraStatus === "error" ? "Camera unavailable · retry" : "Camera is off."}</span></div>
+            <div><b>Face profile</b><span data-state={faceProfileLoading ? "pending" : faceProfileError ? "failed" : faceEnrolled ? "verified" : "pending"}>{faceProfileLoading ? "Checking enrollment..." : faceProfileError ? "Could not load · retry" : faceEnrolled ? "Enrolled" : "Enrollment required"}</span></div>
+            <div><b>Image capture</b><span data-state={captureStatus === "failed" ? "failed" : captureStatus === "captured" ? "verified" : captureStatus === "capturing" ? "pending" : "idle"}>{captureStatus === "capturing" ? "Capturing image..." : captureStatus === "captured" ? "Capture ready" : captureStatus === "failed" ? "Capture failed" : "Waiting"}</span></div>
+            <div><b>Face detection</b><span data-state={faceDetectionStatus}>{faceDetectionStatus === "detecting" ? "Detecting face..." : faceDetectionStatus === "verified" ? "Face detected successfully." : faceDetectionStatus === "not_detected" ? "Face not detected." : faceDetectionStatus === "multiple_faces" ? "Multiple faces detected." : faceDetectionStatus === "unavailable" ? "Face model unavailable." : faceDetectionStatus === "inconclusive" ? "Face detection inconclusive." : faceDetectionStatus === "failed" ? "Face detection failed." : "Waiting"}</span></div>
+            <div><b>Face identity</b><span data-state={faceVerificationStatus}>{faceVerificationStatus === "verifying" ? "Verifying face identity..." : faceVerificationStatus === "verified" ? "Face verification successful." : faceVerificationStatus === "failed" ? "Verification failed" : faceVerificationStatus === "inconclusive" ? "Verification inconclusive" : faceVerificationStatus === "not_applicable" ? "Enrollment" : "Waiting"}</span></div>
+            <div><b>Liveness</b><span data-state={livenessStatus}>{livenessStatus === "capturing" ? "Complete the liveness challenge." : livenessStatus === "verifying" ? "Verifying liveness..." : livenessStatus === "verified" ? "Liveness verified." : livenessStatus === "failed" ? "Liveness failed" : livenessStatus === "inconclusive" ? "Liveness inconclusive" : "Waiting"}</span></div>
+            <div><b>Location</b><span data-state={locationStatus}>{locationStatus === "requesting" ? "Requesting current GPS..." : locationStatus === "verifying" ? "Validating location..." : locationStatus === "verified" ? "Location verification successful." : locationStatus === "failed" ? "Location verification failed" : locationStatus === "optional" || !policy.require_location ? "Not required" : "Waiting"}</span></div>
+          </div>
+          <button type="button" className="secondary-btn camera-button" onClick={videoReady ? stopCamera : startCamera} disabled={busy || cameraStatus === "requesting"}><Camera size={16} /> {videoReady ? "Turn camera off" : cameraStatus === "requesting" ? "Waiting for permission..." : cameraStatus === "error" ? "Retry camera" : "Enable camera"}</button>
+          {faceProfileError && <button type="button" className="enroll-button" onClick={refreshFaceProfile} disabled={faceProfileLoading}>Retry face profile check</button>}
+          {!faceEnrolled && !faceProfileLoading && !faceProfileError && <><label className="consent-label"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /> I consent to FaceTrack processing brief camera frames in memory to create an encrypted face template for attendance. Raw frames are not retained, and I can withdraw consent by removing my profile. Webcam liveness checks are heuristic and cannot prevent every spoofing attempt.</label>
+          <button type="button" className="enroll-button" onClick={enrollFace} disabled={busy || !videoReady || !consent}><Fingerprint size={15} /> Enroll face profile</button></>}
+          {faceEnrolled && <><div className="face-enrolled-note" role="status"><Fingerprint size={15} /> FACE PROFILE ENROLLED · Encrypted template</div><button type="button" className="enroll-button remove-face-button" onClick={deleteFaceProfile} disabled={busy}>Remove face profile and withdraw consent</button></>}
+        </>}
         <form onSubmit={submitAttendance}>
           {!todayRecord && <><label className="field-label" htmlFor="site">Attendance location</label>
           <select id="site" value={siteId} onChange={(e) => setSiteId(e.target.value)} required>
             {!sites.length && <option value="">No active sites configured</option>}
             {sites.map((site) => <option key={site.id} value={site.id}>{site.name} · {site.radius_meters}m geofence</option>)}
           </select></>}
-          <div className="check-list"><div><span className="check-step"><Fingerprint size={16} /></span><span><b>Face verification</b><small>{policy?.require_face ? "Live camera capture with liveness check" : "Not required by attendance policy"}</small></span><span className={!policy?.require_face || videoReady ? "step-done" : "step-wait"}>{!policy?.require_face ? "Optional" : videoReady ? "Ready" : "Waiting"}</span></div>
-            <div><span className="check-step"><MapPin size={16} /></span><span><b>Location verification</b><small>{!policy?.require_location ? "Not required by attendance policy" : accuracy ? `GPS accuracy ±${Math.round(accuracy)}m` : "Precise location will be requested"}</small></span><span className={!policy?.require_location || position ? "step-done" : "step-wait"}>{!policy?.require_location ? "Optional" : position ? "Located" : "Waiting"}</span></div></div>
-          {!todayRecord?.checked_out_at && <button className="primary-btn submit-checkin" disabled={busy || (!todayRecord && !sites.length) || !policy || (policy?.require_face && !faceEnrolled)}>{busy ? "Verifying..." : <>Verify & {todayRecord ? "check out" : "check in"} <ArrowRight size={16} /></>}</button>}
+          <div className="check-list"><div><span className="check-step"><Fingerprint size={16} /></span><span><b>Face verification</b><small>{policy?.require_face ? "Live camera capture with liveness check" : "Not required by attendance policy"}</small></span><span className={!policy?.require_face || (faceEnrolled && videoReady && !faceProfileLoading) ? "step-done" : "step-wait"}>{!policy?.require_face ? "Optional" : faceProfileLoading ? "Checking" : faceProfileError ? "Retry profile" : !faceEnrolled ? "Enroll first" : videoReady ? "Ready" : "Camera off"}</span></div>
+            <div><span className="check-step"><MapPin size={16} /></span><span><b>Location verification</b><small>{!policy?.require_location ? "Not required by attendance policy" : locationStatus === "verified" ? "Location verification successful." : accuracy ? `GPS accuracy ±${Math.round(accuracy)}m · awaiting server validation` : "Precise location will be requested after face verification"}</small></span><span className={!policy?.require_location ? "step-done" : locationStatus === "verified" ? "step-done" : "step-wait"}>{!policy?.require_location ? "Optional" : locationStatus === "requesting" ? "Requesting" : locationStatus === "verifying" ? "Checking" : locationStatus === "verified" ? "Verified" : locationStatus === "failed" ? "Failed" : "Waiting"}</span></div></div>
+          {!todayRecord?.checked_out_at && <button className="primary-btn submit-checkin" disabled={busy || (!todayRecord && !sites.length) || !policy || (policy?.require_face && (!faceEnrolled || !videoReady || faceProfileLoading || Boolean(faceProfileError)))}>{busy ? captureStatus === "capturing" ? "Capturing..." : "Verifying..." : faceVerificationStatus === "failed" || livenessStatus === "failed" || locationStatus === "failed" ? "Retry verification" : <>Verify & {todayRecord ? "check out" : "check in"} <ArrowRight size={16} /></>}</button>}
         </form>
       </section>
       <section className="panel personal-history"><div className="panel-heading"><div><h2>Your recent activity</h2><p>Up to 500 most recent records</p></div></div>
@@ -850,27 +1393,119 @@ export function Attendance({ user }) {
           <button className="secondary-btn" disabled={busy || !(monthly?.records || []).length}>Submit correction request</button>
         </form>
       </section>
+      {(user.role === "employee" || user.role === "student") && <section className="panel manual-exception-panel"><div className="panel-heading"><div><h2>Request manual attendance review</h2><p>For camera or accessibility failures only.</p></div><ShieldCheck size={18} className="panel-icon" /></div>
+        <p className="form-note">This request does not mark attendance. An authorized manager or administrator must review it. If approved, the record is labeled manual and remains unverified by face and GPS.</p>
+        <form className="stack-form" onSubmit={submitManualException}>
+          <label>Attendance date (organization local)<input type="date" max={monthly?.today || undefined} required value={manualExceptionForm.requested_work_date} onChange={(event) => setManualExceptionForm({ ...manualExceptionForm, requested_work_date: event.target.value, requested_check_in: "" })} /></label>
+          <label>Attendance location<select required value={manualExceptionForm.requested_site_id} onChange={(event) => setManualExceptionForm({ ...manualExceptionForm, requested_site_id: event.target.value })}><option value="">Select a location</option>{sites.map((site) => <option key={site.id} value={site.id}>{site.name}</option>)}</select></label>
+          <label>Claimed check-in time (organization local)<input type="datetime-local" required value={manualExceptionForm.requested_check_in} onChange={(event) => setManualExceptionForm({ ...manualExceptionForm, requested_check_in: event.target.value })} /></label>
+          <label>Reason<textarea minLength="5" maxLength="1000" required value={manualExceptionForm.reason} onChange={(event) => setManualExceptionForm({ ...manualExceptionForm, reason: event.target.value })} placeholder="Explain why camera verification was unavailable." /></label>
+          <button className="secondary-btn" disabled={busy || !sites.length}>Submit manual review request</button>
+        </form>
+      </section>}
     </div>
-    <section className="panel corrections-panel"><div className="panel-heading"><div><h2>{user.role === "admin" || user.role === "manager" ? "Department correction requests" : "Your correction requests"}</h2><p>Review and approval history</p></div></div>
-      {corrections.length ? <div className="table-scroll"><table><thead><tr><th>RECORD</th><th>REASON</th><th>STATUS</th>{(user.role === "admin" || user.role === "manager") && <th>REVIEW</th>}</tr></thead><tbody>{corrections.map((request) => <tr key={request.id}><td>{request.attendance_id}</td><td>{request.reason}</td><td><span className="role-pill">{request.status}</span></td>{(user.role === "admin" || user.role === "manager") && <td>{request.status === "pending" && <><button className="table-action" onClick={() => reviewCorrection(request.id, true)}>Approve</button><button className="table-action" onClick={() => reviewCorrection(request.id, false)}>Reject</button></>}</td>}</tr>)}</tbody></table></div> : <EmptyState icon={CalendarDays} title="No correction requests" body="Submitted requests will appear here." />}
+    <section className="panel corrections-panel"><div className="panel-heading"><div><h2>{user.role === "admin" || user.role === "manager" ? "Department attendance requests" : "Your attendance requests"}</h2><p>Corrections and manual exception review history</p></div></div>
+      {corrections.length ? <div className="table-scroll"><table><thead><tr><th>RECORD / REQUEST</th><th>REASON</th><th>STATUS</th>{(user.role === "admin" || user.role === "manager") && <th>REVIEW</th>}</tr></thead><tbody>{corrections.map((request) => { const manual = request.request_type === "manual_exception"; return <tr key={request.id}><td>{manual ? <><b>Manual exception · {request.requested_work_date}</b><small className="table-subtext">{request.requested_site_name || `Location #${request.requested_site_id}`} · no face/GPS verification</small></> : `Record #${request.attendance_id}`}</td><td>{request.reason}</td><td><span className="role-pill">{request.status}</span></td>{(user.role === "admin" || user.role === "manager") && <td>{request.status === "pending" && <><button className="table-action" onClick={() => reviewCorrection(request.id, true, request.request_type)}>Approve</button><button className="table-action" onClick={() => reviewCorrection(request.id, false, request.request_type)}>Reject</button></>}</td>}</tr>; })}</tbody></table></div> : <EmptyState icon={CalendarDays} title="No attendance requests" body="Submitted requests will appear here." />}
+    </section>
+  </>;
+}
+
+function StudentDashboard({ user }) {
+  const [dashboard, setDashboard] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const { data } = await api.get("/attendance/my-dashboard");
+      setDashboard(data);
+      setError("");
+    } catch (requestError) {
+      setError(apiErrorMessage(requestError, "Could not load your attendance summary."));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const requiredProfileFields = [
+    user.phone_number,
+    user.course,
+    user.class_division,
+    user.academic_year,
+  ];
+  const profileComplete = requiredProfileFields.every((value) => Boolean(value?.trim()));
+  const records = dashboard?.records || [];
+  const todayRecord = records.find((record) => record.work_date === dashboard?.today);
+  const todayLocationStatus = todayRecord
+    ? todayRecord.location_verified ? "Verified today" : "Not required"
+    : "No check today";
+
+  return <>
+    <PageHeading
+      eyebrow={dashboard?.today || "STUDENT OVERVIEW"}
+      title={`Welcome, ${user.full_name}`}
+      description="Your attendance, account setup, and recent activity."
+      actions={<Link className="primary-btn" to="/attendance"><Camera size={16} /> Open attendance</Link>}
+    />
+    {error && <div className="notice error-box" role="alert">{error}</div>}
+    <div className="stats-grid">
+      <StatCard label="Attendance rate" value={loading ? "—" : `${dashboard?.attendance_percentage ?? 0}%`} change="Selected period" icon={Activity} tone="blue" />
+      <StatCard label="Attendance days" value={loading ? "—" : dashboard?.attendance_days ?? 0} change="Recorded days" icon={CalendarDays} tone="green" />
+      <StatCard label="Late days" value={loading ? "—" : dashboard?.late_days ?? 0} change="Current period" icon={Clock3} tone="rose" />
+      <StatCard label="Today" value={loading ? "—" : todayRecord ? "Checked in" : "Not checked in"} change={todayRecord?.day_status?.replace("_", " ") || "No attendance record"} icon={MapPin} tone="green" />
+    </div>
+    <section className="panel student-onboarding-panel">
+      <div className="panel-heading"><div><h2>Account setup</h2><p>Keep your student profile and verification status up to date.</p></div><ShieldCheck size={19} className="panel-icon" /></div>
+      <div className="student-setup-grid">
+        <article className={`student-setup-card ${profileComplete ? "complete" : ""}`}>
+          <div><b>Student profile</b><span>{profileComplete ? "Complete" : "Needs details"}</span></div>
+          <p>Phone, course, class/division, and academic year</p>
+          <Link className="text-link" to="/profile">{profileComplete ? "Review profile" : "Complete profile"} <ArrowRight size={14} /></Link>
+        </article>
+        <article className={`student-setup-card ${user.face_enrolled ? "complete" : ""}`}>
+          <div><b>Face profile</b><span>{user.face_enrolled ? "Enrolled" : "Not enrolled"}</span></div>
+          <p>Face and liveness checks apply when required by your organization.</p>
+          <Link className="text-link" to="/attendance">{user.face_enrolled ? "Open attendance" : "Enroll from attendance"} <ArrowRight size={14} /></Link>
+        </article>
+        <article className={`student-setup-card ${todayRecord?.location_verified ? "complete" : ""}`}>
+          <div><b>Location check</b><span>{todayLocationStatus}</span></div>
+          <p>GPS and geofence verification are enforced by the attendance policy.</p>
+          <Link className="text-link" to="/attendance">View attendance <ArrowRight size={14} /></Link>
+        </article>
+      </div>
+    </section>
+    <section className="panel student-records-panel">
+      <div className="panel-heading"><div><h2>Recent attendance</h2><p>Live records from your organization account.</p></div><Link className="text-link" to="/attendance">View history <ArrowRight size={14} /></Link></div>
+      {records.length ? <div className="table-scroll"><table><thead><tr><th>DATE</th><th>SITE</th><th>CHECK-IN</th><th>CHECK-OUT</th><th>STATUS</th><th>LOCATION</th></tr></thead><tbody>
+        {records.slice(0, 8).map((record) => <tr key={record.id}><td>{record.work_date}</td><td>{record.site_name}</td><td>{formatOrgTime(record.checked_in_at, dashboard?.timezone)}</td><td>{formatOrgTime(record.checked_out_at, dashboard?.timezone)}</td><td>{record.record_source === "manual_exception" ? "Manual exception · " : ""}{record.day_status?.replace("_", " ") || "—"}</td><td><span className={`status-pill ${record.location_verified ? "" : "inactive-pill"}`}>{record.location_verified ? "Verified" : "Not verified"}</span></td></tr>)}
+      </tbody></table></div> : <EmptyState icon={CalendarDays} title={loading ? "Loading attendance" : "No attendance records yet"} body={loading ? "Your recent records will appear shortly." : "Completed check-ins will appear here."} />}
     </section>
   </>;
 }
 
 export function People({ actor }) {
   const [users, setUsers] = useState([]); const [error, setError] = useState("");
+  const [studentRegistrations, setStudentRegistrations] = useState([]);
+  const [invitations, setInvitations] = useState([]);
+  const [invitationStatusFilter, setInvitationStatusFilter] = useState("all");
+  const [reviewingRegistrationId, setReviewingRegistrationId] = useState(null);
+  const [registrationReasons, setRegistrationReasons] = useState({});
   const [filter, setFilter] = useState("");
   const [roleFilter, setRoleFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [departmentFilter, setDepartmentFilter] = useState("");
+  const [departmentSearchQuery, setDepartmentSearchQuery] = useState("");
   const [sortBy, setSortBy] = useState("full_name");
   const [page, setPage] = useState(0);
   const [total, setTotal] = useState(0);
   const [departments, setDepartments] = useState([]);
   const [managerOptions, setManagerOptions] = useState([]);
   const [form, setForm] = useState({ full_name: "", email: "", password: "", role: "employee", department_id: "", employee_number: "", student_number: "" });
-  const [invite, setInvite] = useState({ email: "", role: "employee", department_id: "", employee_number: "", student_number: "" });
+  const [invite, setInvite] = useState({ email: "", role: "employee", department_id: "", employee_number: "", student_number: "", expires_in_days: "7" });
   const [inviteToken, setInviteToken] = useState("");
+  const [inviteExpiresAt, setInviteExpiresAt] = useState("");
+  const [inviteCopied, setInviteCopied] = useState(false);
   const [importedInvites, setImportedInvites] = useState([]);
   const [editingId, setEditingId] = useState(null);
   const [historyPerson, setHistoryPerson] = useState(null);
@@ -879,8 +1514,10 @@ export function People({ actor }) {
   const [editingDepartmentId, setEditingDepartmentId] = useState(null);
   const [editingDepartmentName, setEditingDepartmentName] = useState("");
   const [departmentManagers, setDepartmentManagers] = useState({});
-  const [inviteMode, setInviteMode] = useState(false);
+  const [inviteMode, setInviteMode] = useState(actor.role === "admin");
   const [saving, setSaving] = useState(false);
+  const [successMessage, setSuccessMessage] = useState("");
+  const [deletingStudentId, setDeletingStudentId] = useState(null);
   const canEdit = actor.role === "admin";
   const pageSize = 20;
   const load = useCallback(async () => {
@@ -894,15 +1531,19 @@ export function People({ actor }) {
         offset: page * pageSize,
         limit: pageSize,
       };
-      const [people, groups, managers] = await Promise.all([
+      const [people, groups, managers, registrations, inviteList] = await Promise.all([
         api.get("/admin/users/directory", { params }),
         api.get("/admin/departments"),
         canEdit ? api.get("/admin/users/managers") : Promise.resolve({ data: [] }),
+        canEdit ? api.get("/admin/student-registrations") : Promise.resolve({ data: [] }),
+        canEdit ? api.get("/admin/invitations") : Promise.resolve({ data: [] }),
       ]);
       setUsers(people.data.items);
       setTotal(people.data.total);
       setDepartments(groups.data);
       setManagerOptions(managers.data);
+      setStudentRegistrations(registrations.data);
+      setInvitations(inviteList.data);
       setError("");
     } catch (err) { setError(err.response?.data?.detail || "Could not load people."); }
   }, [canEdit, departmentFilter, filter, page, roleFilter, sortBy, statusFilter]);
@@ -951,18 +1592,41 @@ export function People({ actor }) {
     });
   }
   async function createInvite(event) {
-    event.preventDefault(); setSaving(true); setError(""); setInviteToken("");
+    event.preventDefault(); setSaving(true); setError(""); setSuccessMessage(""); setInviteToken("");
     try {
-      const { data } = await api.post("/admin/invites", {
+      const { data } = await api.post(canEdit ? "/admin/invitations" : "/admin/invites", {
         ...invite,
+        expires_in_days: Number(invite.expires_in_days),
         department_id: invite.department_id ? Number(invite.department_id) : null,
         employee_number: invite.employee_number || null,
         student_number: invite.student_number || null,
       });
       setInviteToken(data.invitation_token);
-      setInvite({ email: "", role: "employee", department_id: "", employee_number: "", student_number: "" });
+      setInviteExpiresAt(data.expires_at);
+      setInviteCopied(false);
+      setInvite({ email: "", role: "employee", department_id: "", employee_number: "", student_number: "", expires_in_days: "7" });
+      if (canEdit) await load();
     } catch (err) { setError(err.response?.data?.detail || "Could not create invitation."); }
     finally { setSaving(false); }
+  }
+  async function copyInvitationToken() {
+    try {
+      await navigator.clipboard.writeText(inviteToken);
+      setInviteCopied(true);
+    } catch {
+      setError("Could not copy the token. Select and copy it manually.");
+    }
+  }
+  async function revokeInvitation(invitation) {
+    if (!window.confirm(`Revoke the ${invitation.role} invitation for ${invitation.email}?`)) return;
+    setSaving(true); setError(""); setSuccessMessage("");
+    try {
+      await api.post(`/admin/invitations/${invitation.id}/revoke`);
+      setSuccessMessage("Invitation revoked. It can no longer be used.");
+      await load();
+    } catch (err) {
+      setError(err.response?.data?.detail || "Could not revoke invitation.");
+    } finally { setSaving(false); }
   }
   async function importCsv(event) {
     const file = event.target.files?.[0];
@@ -995,6 +1659,26 @@ export function People({ actor }) {
       const { data } = await api.get(`/admin/users/${person.id}/attendance`);
       setHistoryRecords(data);
     } catch (err) { setError(err.response?.data?.detail || "Could not load attendance history."); }
+  }
+  async function reviewStudentRegistration(registration, approve) {
+    setReviewingRegistrationId(registration.id);
+    setError("");
+    try {
+      await api.post(`/admin/student-registrations/${registration.id}/review`, {
+        approve,
+        reason: registrationReasons[registration.id] || null,
+      });
+      setRegistrationReasons((reasons) => {
+        const next = { ...reasons };
+        delete next[registration.id];
+        return next;
+      });
+      await load();
+    } catch (err) {
+      setError(apiErrorMessage(err, "Could not review this student application."));
+    } finally {
+      setReviewingRegistrationId(null);
+    }
   }
   async function createDepartment(event) {
     event.preventDefault(); setSaving(true); setError("");
@@ -1035,12 +1719,68 @@ export function People({ actor }) {
       await load();
     } catch (err) { setError(err.response?.data?.detail || "Could not change account status."); }
   }
+  async function deleteStudent(person) {
+    if (!canEdit || person.role !== "student") return;
+    const studentId = person.student_number || "No student ID";
+    const confirmed = window.confirm(
+      `Deactivate student "${person.full_name}" (ID: ${studentId})? Their account and biometric profile will be deactivated, while attendance and audit history are retained.`,
+    );
+    if (!confirmed) return;
+    setDeletingStudentId(person.id);
+    setError("");
+    try {
+      await api.delete(`/admin/students/${person.id}`);
+      await load();
+    } catch (err) {
+      setError(apiErrorMessage(err, "Could not deactivate this student."));
+    } finally {
+      setDeletingStudentId(null);
+    }
+  }
+  function selectDepartmentFilter(departmentId) {
+    setDepartmentFilter(String(departmentId));
+    setFilter("");
+    setRoleFilter("");
+    setPage(0);
+    setDepartmentSearchQuery("");
+  }
+  const normalize = normalizeDepartmentSearch;
+  const normalizedDepartmentQuery = normalize(departmentSearchQuery);
+  const filteredDepartments = departments.filter((department) =>
+    normalize(department.name).includes(normalizedDepartmentQuery)
+  );
+  const visibleInvitations = invitations.filter((invitation) =>
+    invitationStatusFilter === "all" || invitation.status === invitationStatusFilter
+  );
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   return <>
     <PageHeading eyebrow="DIRECTORY" title="People" description="Search, filter, edit, and export organization users." actions={<>{canEdit && <label className="secondary-btn upload-button"><Upload size={15} /> Import CSV<input type="file" accept=".csv,text/csv" onChange={importCsv} disabled={saving} /></label>}<button className="secondary-btn" onClick={exportCsv}><ArrowDownToLine size={15} /> Export CSV</button></>} />
-    {canEdit && <p className="csv-hint">CSV imports create invitations, not accounts. Required headers: email, full_name, role. Optional: department_id, employee_number, student_number.</p>}
+    {canEdit && <p className="csv-hint">CSV imports create invitations, not accounts. Required headers: email, full_name, role. Student invitations also require student_number. Optional: department_id, employee_number.</p>}
     {error && <div className="notice error-box">{error}</div>}
+    {successMessage && <div className="notice success-box" role="status">{successMessage}</div>}
     {importedInvites.length > 0 && <div className="invite-token imported-token"><b>{importedInvites.length} CSV invitation(s) created. Copy these one-time tokens now.</b>{importedInvites.map((item) => <code key={item.email}>{item.email}: {item.invitation_token}</code>)}</div>}
+    {canEdit && <section className="panel invitations-panel">
+      <div className="panel-heading"><div><h2>Registration invitations</h2><p>{invitations.filter((item) => item.status === "active").length} active · {invitations.filter((item) => item.status === "used").length} used</p></div><div className="heading-actions"><select aria-label="Filter invitations" value={invitationStatusFilter} onChange={(event) => setInvitationStatusFilter(event.target.value)}><option value="all">All invitations</option><option value="active">Active</option><option value="used">Used</option><option value="expired">Expired</option><option value="revoked">Revoked</option></select><button className="primary-btn" type="button" onClick={() => { resetForm(); setInviteMode(true); setInviteToken(""); }}>Generate invitation</button></div></div>
+      {visibleInvitations.length ? <div className="table-scroll"><table><thead><tr><th>EMAIL</th><th>ROLE</th><th>DEPARTMENT</th><th>CREATED / EXPIRES</th><th>STATUS</th><th>ACTION</th></tr></thead><tbody>{visibleInvitations.map((invitation) => <tr key={invitation.id}><td>{invitation.email}<small className="table-subtext">{invitation.student_number || invitation.employee_number || ""}</small></td><td><span className="role-pill">{invitation.role}</span></td><td>{invitation.department_name || "—"}</td><td>{formatOrgTime(invitation.created_at, "UTC")}<small className="table-subtext">Expires {formatOrgTime(invitation.expires_at, "UTC")}</small>{invitation.used_at && <small className="table-subtext">Used {formatOrgTime(invitation.used_at, "UTC")}</small>}</td><td><span className={`status-pill ${invitation.status === "active" ? "" : "inactive-pill"}`}>{invitation.status}</span></td><td>{invitation.status === "active" && <button className="table-action correction-reject" disabled={saving} onClick={() => revokeInvitation(invitation)}>Revoke</button>}</td></tr>)}</tbody></table></div> : <EmptyState icon={Users} title="No invitations found" body="Generate an invitation for a new organization account." />}
+    </section>}
+    {canEdit && <section className="panel student-registrations-panel">
+      <div className="panel-heading"><div><h2>Pending student applications</h2><p>{studentRegistrations.length} application(s) awaiting review.</p></div><ShieldCheck size={18} className="panel-icon" /></div>
+      {studentRegistrations.length ? <div className="table-scroll"><table><thead><tr><th>STUDENT</th><th>ID / DEPARTMENT</th><th>COURSE / CLASS</th><th>ACADEMIC YEAR</th><th>SUBMITTED</th><th>REVIEW</th></tr></thead><tbody>
+        {studentRegistrations.map((registration) => <tr key={registration.id}>
+          <td><div className="person-cell"><span><b>{registration.full_name}</b><small>{registration.email}</small><small>{registration.phone_number}</small></span></div></td>
+          <td>{registration.student_number}<small className="table-subtext">{registration.department_name || "No department"}</small></td>
+          <td>{registration.course}<small className="table-subtext">{registration.class_division}</small></td>
+          <td>{registration.academic_year}</td>
+          <td>{formatOrgTime(registration.submitted_at, "UTC")}</td>
+          <td><label className="registration-review-note">Review note<input aria-label={`Review note for ${registration.full_name}`} maxLength="500" value={registrationReasons[registration.id] || ""} onChange={(event) => setRegistrationReasons({ ...registrationReasons, [registration.id]: event.target.value })} /></label>
+            <div className="registration-review-actions">
+              <button className="table-action" disabled={reviewingRegistrationId === registration.id} onClick={() => reviewStudentRegistration(registration, true)}>Approve</button>
+              <button className="table-action correction-reject" disabled={reviewingRegistrationId === registration.id} onClick={() => reviewStudentRegistration(registration, false)}>Reject</button>
+            </div>
+          </td>
+        </tr>)}
+      </tbody></table></div> : <EmptyState icon={Users} title="No pending student applications" body="Student requests appear here after invitation-bound registration." />}
+    </section>}
     <div className="people-layout">
       <section className="panel"><div className="panel-heading"><div><h2>Team directory</h2><p>{total} people in your workspace</p></div><div className="search-field"><Search size={15} /><input placeholder="Search people" value={filter} onChange={(e) => { setFilter(e.target.value); setPage(0); }} /></div></div>
         <div className="directory-filters">
@@ -1049,16 +1789,17 @@ export function People({ actor }) {
           <select aria-label="Filter by account status" value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setPage(0); }}><option value="">All statuses</option><option value="active">Active</option><option value="inactive">Inactive</option></select>
           <select aria-label="Sort people" value={sortBy} onChange={(e) => setSortBy(e.target.value)}><option value="full_name">Name</option><option value="email">Email</option><option value="role">Role</option><option value="created_at">Date added</option></select>
         </div>
-        <div className="table-scroll"><table><thead><tr><th>PERSON</th><th>IDENTIFIER</th><th>ROLE</th><th>DEPARTMENT</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody>{users.map((person) => <tr key={person.id}><td><div className="person-cell"><div className="table-avatar">{person.full_name[0]?.toUpperCase()}</div><span><b>{person.full_name}</b><small>{person.email}</small></span></div></td><td>{person.employee_number || person.student_number || "—"}</td><td><span className="role-pill">{person.role}</span></td><td>{departments.find((department) => department.id === person.department_id)?.name || "—"}</td><td><span className={`status-pill ${person.is_active ? "" : "inactive-pill"}`}><span className="live-dot" /> {person.is_active ? "Active" : "Inactive"}</span></td><td className="directory-actions"><button className="table-action" onClick={() => editPerson(person)} title="Edit user"><Edit3 size={14} /></button><button className="table-action" onClick={() => showHistory(person)} title="View attendance history"><CalendarDays size={14} /></button>{canEdit && <button className="table-action" onClick={() => toggleActive(person)}>{person.is_active ? "Deactivate" : "Activate"}</button>}</td></tr>)}</tbody></table>{users.length === 0 && <EmptyState icon={Users} title="No people found" body="Adjust filters or create an account or invitation." />}</div>
+        <div className="table-scroll"><table><thead><tr><th>PERSON</th><th>IDENTIFIER</th><th>ROLE</th><th>DEPARTMENT</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody>{users.map((person) => <tr key={person.id}><td><div className="person-cell"><div className="table-avatar">{person.full_name[0]?.toUpperCase()}</div><span><b>{person.full_name}</b><small>{person.email}</small></span></div></td><td>{person.employee_number || person.student_number || "—"}</td><td><span className="role-pill">{person.role}</span></td><td>{person.department_name || departments.find((department) => department.id === person.department_id)?.name || "—"}</td><td><span className={`status-pill ${person.is_active ? "" : "inactive-pill"}`}><span className="live-dot" /> {person.registration_status === "pending" ? "Pending approval" : person.is_active ? "Active" : "Inactive"}</span></td><td className="directory-actions"><button className="table-action" disabled={["pending", "rejected"].includes(person.registration_status)} onClick={() => editPerson(person)} title={person.registration_status === "pending" || person.registration_status === "rejected" ? "Review the student application first" : "Edit user"}><Edit3 size={14} /></button><button className="table-action" onClick={() => showHistory(person)} title="View attendance history"><CalendarDays size={14} /></button>{canEdit && !["pending", "rejected"].includes(person.registration_status) && <button className="table-action" onClick={() => toggleActive(person)}>{person.is_active ? "Deactivate" : "Activate"}</button>}{canEdit && person.role === "student" && person.is_active && !["pending", "rejected"].includes(person.registration_status) && <button type="button" className="table-action student-delete-action" aria-label={`Delete student ${person.full_name} (${person.student_number || "No student ID"})`} title="Deactivate student and retain attendance history" disabled={deletingStudentId === person.id} onClick={() => deleteStudent(person)}><Trash2 size={14} /></button>}</td></tr>)}</tbody></table>{users.length === 0 && <EmptyState icon={Users} title="No people found" body="Adjust filters or create an account or invitation." />}</div>
         {total > pageSize && <div className="pagination-bar"><span>Page {page + 1} of {totalPages}</span><div><button className="secondary-btn" disabled={!page} onClick={() => setPage((value) => value - 1)}><ChevronLeft size={14} /> Previous</button><button className="secondary-btn" disabled={page + 1 >= totalPages} onClick={() => setPage((value) => value + 1)}>Next <ChevronRight size={14} /></button></div></div>}
       </section>
       <section className="panel create-user-panel"><div className="panel-heading"><div><h2>{editingId ? "Edit person" : inviteMode ? "Invite a person" : "Add a person"}</h2><p>{editingId ? "Update profile, role, identifiers, and department." : inviteMode ? "Create a single-use registration invitation." : "Create an organization account."}</p></div><button className="inline-link" type="button" onClick={() => { resetForm(); setInviteMode(!inviteMode); setInviteToken(""); }}>{inviteMode ? "Create directly" : "Invite instead"}</button></div>
         {inviteMode ? <form className="stack-form" onSubmit={createInvite}><label>Work email<input required type="email" value={invite.email} onChange={(e) => setInvite({ ...invite, email: e.target.value })} /></label>
           <label>Role<select value={invite.role} onChange={(e) => setInvite({ ...invite, role: e.target.value, employee_number: e.target.value === "employee" ? invite.employee_number : "", student_number: e.target.value === "student" ? invite.student_number : "" })}><option value="employee">Employee</option><option value="student">Student</option>{canEdit && <><option value="manager">Manager</option><option value="admin">Administrator</option></>}</select></label>
           <label>Department<select value={invite.department_id} onChange={(e) => setInvite({ ...invite, department_id: e.target.value })}><option value="">No department</option>{departments.map((department) => <option key={department.id} value={department.id}>{department.name}</option>)}</select></label>
-          {(invite.role === "employee" || invite.role === "student") && <label>{invite.role === "student" ? "Student ID" : "Employee ID"}<input maxLength="64" value={invite.role === "student" ? invite.student_number : invite.employee_number} onChange={(e) => setInvite({ ...invite, [invite.role === "student" ? "student_number" : "employee_number"]: e.target.value })} /></label>}
+          {(invite.role === "employee" || invite.role === "student") && <label>{invite.role === "student" ? "Student ID" : "Employee ID"}<input required={invite.role === "student"} maxLength="64" value={invite.role === "student" ? invite.student_number : invite.employee_number} onChange={(e) => setInvite({ ...invite, [invite.role === "student" ? "student_number" : "employee_number"]: e.target.value })} /></label>}
+          <label>Expires in days (1–90)<input required type="number" min="1" max="90" value={invite.expires_in_days} onChange={(e) => setInvite({ ...invite, expires_in_days: e.target.value })} /></label>
           <button className="primary-btn" disabled={saving}>{saving ? "Creating..." : "Generate invitation"}</button>
-          {inviteToken && <div className="invite-token"><b>Copy this one-time token and send it to the invitee.</b><code>{inviteToken}</code><span>Expires in 7 days. The token is shown only once.</span></div>}
+          {inviteToken && <div className="invite-token"><b>Copy this one-time token and send it to the invitee.</b><code>{inviteToken}</code><button type="button" className="secondary-btn" onClick={copyInvitationToken}>{inviteCopied ? "Copied" : "Copy token"}</button><span>Expires {formatOrgTime(inviteExpiresAt, "UTC")}. The token is shown only once.</span></div>}
         </form> : <form className="stack-form" onSubmit={create}><label>Full name<input required maxLength="160" value={form.full_name} onChange={(e) => setForm({ ...form, full_name: e.target.value })} placeholder="Jordan Lee" /></label>
           <label>Work email<input required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="jordan@company.com" /></label>
           {!editingId && <label>Temporary password<input required type="password" minLength="12" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder="At least 12 characters" /></label>}
@@ -1071,19 +1812,27 @@ export function People({ actor }) {
       </section>
     </div>
     {historyPerson && <section className="panel history-panel"><div className="panel-heading"><div><h2>{historyPerson.full_name} · attendance history</h2><p>{historyRecords.length} record(s) · most recent 500</p></div><button className="table-action" onClick={() => setHistoryPerson(null)} aria-label="Close history"><X size={16} /></button></div>
-      {historyRecords.length ? <div className="table-scroll"><table><thead><tr><th>DATE</th><th>SITE</th><th>CHECK-IN</th><th>CHECK-OUT</th><th>STATUS</th><th>HOURS</th></tr></thead><tbody>{historyRecords.map((record) => <tr key={record.id}><td>{record.work_date}</td><td>{record.site_name}</td><td>{formatOrgTime(record.checked_in_at, "UTC")}</td><td>{formatOrgTime(record.checked_out_at, "UTC")}</td><td>{record.day_status.replace("_", " ")}</td><td>{record.worked_minutes == null ? "—" : `${(record.worked_minutes / 60).toFixed(1)} h`}</td></tr>)}</tbody></table></div> : <EmptyState icon={CalendarDays} title="No attendance history" body="The selected user has no attendance records yet." />}
+      {historyRecords.length ? <div className="table-scroll"><table><thead><tr><th>DATE</th><th>SITE</th><th>CHECK-IN</th><th>CHECK-OUT</th><th>STATUS</th><th>HOURS</th></tr></thead><tbody>{historyRecords.map((record) => <tr key={record.id}><td>{record.work_date}</td><td>{record.site_name}</td><td>{formatOrgTime(record.checked_in_at, "UTC")}</td><td>{formatOrgTime(record.checked_out_at, "UTC")}</td><td>{record.record_source === "manual_exception" ? "Manual exception · " : ""}{record.day_status.replace("_", " ")}</td><td>{record.worked_minutes == null ? "—" : `${(record.worked_minutes / 60).toFixed(1)} h`}</td></tr>)}</tbody></table></div> : <EmptyState icon={CalendarDays} title="No attendance history" body="The selected user has no attendance records yet." />}
     </section>}
     {canEdit && <section className="panel departments-panel"><div className="panel-heading"><div><h2>Departments</h2><p>Assign managers to scope departmental access.</p></div></div>
+      <div className="department-course-search">
+        <div className="search-field"><Search size={15} /><input aria-label="Search departments" placeholder="Search departments" value={departmentSearchQuery} onChange={(event) => setDepartmentSearchQuery(event.target.value)} />
+          {departmentSearchQuery && <button type="button" className="table-action" aria-label="Clear department search" onClick={() => setDepartmentSearchQuery("")}><X size={14} /></button>}
+        </div>
+        {departmentSearchQuery.trim() && <span className="department-course-count" role="status">{filteredDepartments.length} matching department{filteredDepartments.length === 1 ? "" : "s"}</span>}
+      </div>
+      {departmentFilter && <div className="selected-directory-filter"><span>Directory filter: {departments.find((department) => String(department.id) === departmentFilter)?.name || "Department"}</span><button type="button" className="table-action" onClick={() => { setDepartmentFilter(""); setRoleFilter(""); setPage(0); }}>Clear selection</button></div>}
       <form className="department-create" onSubmit={createDepartment}><input placeholder="New department name" value={departmentName} onChange={(e) => setDepartmentName(e.target.value)} required /><button className="secondary-btn" disabled={saving}>Add department</button></form>
-      {departments.map((department) => <div className="department-row" key={department.id}>
+      {filteredDepartments.length ? filteredDepartments.map((department) => <div className="department-row" key={department.id}>
         {editingDepartmentId === department.id
           ? <form className="department-edit-form" onSubmit={saveDepartment}><input aria-label={`Department name ${department.name}`} required maxLength="120" value={editingDepartmentName} onChange={(event) => setEditingDepartmentName(event.target.value)} /><button className="table-action" disabled={saving}>Save name</button><button type="button" className="table-action" onClick={() => setEditingDepartmentId(null)}>Cancel</button></form>
           : <b>{department.name}</b>}
         <select aria-label={`Manager for ${department.name}`} value={departmentManagers[department.id] ?? department.manager_id ?? ""} onChange={(e) => setDepartmentManagers({ ...departmentManagers, [department.id]: e.target.value })}><option value="">Unassigned manager</option>{managerOptions.map((person) => <option key={person.id} value={person.id}>{person.full_name}</option>)}</select>
+        <button type="button" className="table-action" aria-label={`Filter by ${department.name}`} onClick={() => selectDepartmentFilter(department.id)}><Search size={14} /></button>
         <button className="table-action" onClick={() => assignManager(department.id)}>Save manager</button>
         {editingDepartmentId !== department.id && <button className="table-action" onClick={() => { setEditingDepartmentId(department.id); setEditingDepartmentName(department.name); }} aria-label={`Rename ${department.name}`}><Edit3 size={14} /></button>}
         <button className="table-action" onClick={() => deleteDepartment(department)} aria-label={`Delete ${department.name}`}><X size={14} /></button>
-      </div>)}
+      </div>) : <div className="department-course-empty" role="status">No matching departments found</div>}
     </section>}
   </>;
 }
@@ -1255,6 +2004,12 @@ function SettingsPage({ canEdit }) {
 
 function Profile({ user, onUpdated }) {
   const [fullName, setFullName] = useState(user.full_name);
+  const [studentDetails, setStudentDetails] = useState({
+    phone_number: user.phone_number || "",
+    course: user.course || "",
+    class_division: user.class_division || "",
+    academic_year: user.academic_year || "",
+  });
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [sessions, setSessions] = useState([]);
@@ -1266,7 +2021,9 @@ function Profile({ user, onUpdated }) {
   async function updateName(event) {
     event.preventDefault(); setBusy(true); setMessage(""); setError("");
     try {
-      const { data } = await api.put("/auth/profile", { full_name: fullName });
+      const payload = { full_name: fullName };
+      if (user.role === "student") Object.assign(payload, studentDetails);
+      const { data } = await api.put("/auth/profile", payload);
       onUpdated(data); setMessage("Profile updated.");
     } catch (err) { setError(err.response?.data?.detail || "Could not update profile."); }
     finally { setBusy(false); }
@@ -1287,8 +2044,15 @@ function Profile({ user, onUpdated }) {
     <PageHeading eyebrow="ACCOUNT" title="My profile" description="Manage your personal information and sign-in security." />
     {message && <div className="notice success-box">{message}</div>}{error && <div className="notice error-box">{error}</div>}
     <div className="profile-layout">
-      <section className="panel"><div className="panel-heading"><div><h2>Personal information</h2><p>Update your account name.</p></div><UserRound size={18} className="panel-icon" /></div>
-        <form className="stack-form" onSubmit={updateName}><label>Full name<input required maxLength="160" value={fullName} onChange={(event) => setFullName(event.target.value)} /></label><label>Work email<input value={user.email} disabled /></label><label>Role<input value={user.role} disabled /></label>{user.employee_number && <label>Employee ID<input value={user.employee_number} disabled /></label>}{user.student_number && <label>Student ID<input value={user.student_number} disabled /></label>}<button className="primary-btn" disabled={busy}>Save profile</button></form>
+      <section className="panel"><div className="panel-heading"><div><h2>Personal information</h2><p>{user.role === "student" ? "Update your contact and academic profile." : "Update your account name."}</p></div><UserRound size={18} className="panel-icon" /></div>
+        <form className="stack-form" onSubmit={updateName}><label>Full name<input required maxLength="160" value={fullName} onChange={(event) => setFullName(event.target.value)} /></label><label>{user.role === "student" ? "Student email" : "Work email"}<input value={user.email} disabled /></label><label>Role<input value={user.role} disabled /></label>{user.employee_number && <label>Employee ID<input value={user.employee_number} disabled /></label>}{user.student_number && <label>Student ID<input value={user.student_number} disabled /></label>}
+          {user.role === "student" && <>
+            <label>Phone number<input required maxLength="32" autoComplete="tel" value={studentDetails.phone_number} onChange={(event) => setStudentDetails({ ...studentDetails, phone_number: event.target.value })} /></label>
+            <label>Course<input required maxLength="120" value={studentDetails.course} onChange={(event) => setStudentDetails({ ...studentDetails, course: event.target.value })} /></label>
+            <label>Class / Division<input required maxLength="80" value={studentDetails.class_division} onChange={(event) => setStudentDetails({ ...studentDetails, class_division: event.target.value })} /></label>
+            <label>Academic year<input required maxLength="32" value={studentDetails.academic_year} onChange={(event) => setStudentDetails({ ...studentDetails, academic_year: event.target.value })} /></label>
+          </>}
+          <button className="primary-btn" disabled={busy}>{busy ? "Saving..." : "Save profile"}</button></form>
       </section>
       <section className="panel"><div className="panel-heading"><div><h2>Change password</h2><p>Use a unique password with at least 12 characters.</p></div><KeyRound size={18} className="panel-icon" /></div>
         <form className="stack-form" onSubmit={updatePassword}><label>Current password<input type="password" autoComplete="current-password" minLength="8" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} required /></label><label>New password<input type="password" autoComplete="new-password" minLength="12" value={newPassword} onChange={(event) => setNewPassword(event.target.value)} required /></label><button className="primary-btn" disabled={busy}>Update password</button></form>
@@ -1312,7 +2076,9 @@ export default function App() {
       const requestedPath = location.state?.from?.pathname;
       const destination = requestedPath && requestedPath !== "/login" && requestedPath !== "/reset-password"
         ? requestedPath
-        : data.role === "admin" || data.role === "manager" ? "/" : "/attendance";
+        : data.role === "admin" || data.role === "manager"
+          ? "/"
+          : data.role === "student" ? "/student-dashboard" : "/attendance";
       navigate(destination, { replace: true });
     } catch (error) {
       localStorage.removeItem("facetrack_token");
@@ -1323,10 +2089,15 @@ export default function App() {
   if (auth.loading) return <div className="loading-screen"><div className="brand-mark"><Fingerprint size={22} /></div><span>Loading your workspace...</span></div>;
   const managementRoles = ["admin", "manager"];
   return <Routes>
-    <Route path="/login" element={auth.user ? <Navigate to="/" replace /> : <Login onLogin={login} />} />
+    <Route path="/login" element={auth.user ? <Navigate to={auth.user.role === "student" ? "/student-dashboard" : "/"} replace /> : <Login onLogin={login} />} />
+    <Route path="/student-login" element={auth.user ? <Navigate to={auth.user.role === "student" ? "/student-dashboard" : "/"} replace /> : <Login onLogin={login} />} />
+    <Route path="/student-register" element={<StudentRegistration />} />
     <Route path="/reset-password" element={<Login onLogin={login} />} />
     <Route element={<RequireAuth user={auth.user} />}>
       <Route element={<Shell user={auth.user} logout={auth.logout} />}>
+        <Route element={<RequireRole user={auth.user} roles={["student"]} />}>
+          <Route path="student-dashboard" element={<StudentDashboard user={auth.user} />} />
+        </Route>
         <Route element={<RequireRole user={auth.user} roles={managementRoles} />}>
           <Route index element={<Dashboard />} />
           <Route path="reports" element={<Reports actor={auth.user} />} />

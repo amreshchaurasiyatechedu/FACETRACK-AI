@@ -17,13 +17,13 @@ vi.mock("../api", () => ({
 vi.mock("../AttendanceTrendChart", () => ({ default: () => null }));
 
 describe("protected application routes", () => {
+  let currentUser;
   beforeEach(() => {
     localStorage.clear();
+    currentUser = { id: 7, email: "employee@example.com", full_name: "Test Employee", role: "employee" };
     api.get.mockImplementation((path) => {
       if (path === "/auth/me") {
-        return Promise.resolve({
-          data: { id: 7, email: "employee@example.com", full_name: "Test Employee", role: "employee" },
-        });
+        return Promise.resolve({ data: currentUser });
       }
       if (path === "/admin/sites") return Promise.resolve({ data: [] });
       if (path === "/admin/policy") {
@@ -49,6 +49,18 @@ describe("protected application routes", () => {
         });
       }
       if (path === "/attendance/corrections") return Promise.resolve({ data: [] });
+      if (path === "/attendance/my-dashboard") {
+        return Promise.resolve({
+          data: {
+            today: new Date().toISOString().slice(0, 10),
+            timezone: "UTC",
+            attendance_percentage: 100,
+            attendance_days: 4,
+            late_days: 0,
+            records: [],
+          },
+        });
+      }
       throw new Error(`Unexpected API request: ${path}`);
     });
     api.post.mockResolvedValue({
@@ -108,6 +120,82 @@ describe("protected application routes", () => {
       email: "employee@example.com",
       password: "employee-password",
     });
+  });
+
+  it("directs student sign-in to the real student dashboard", async () => {
+    currentUser = {
+      id: 12,
+      email: "student@example.com",
+      full_name: "Test Student",
+      role: "student",
+      phone_number: "555-0120",
+      course: "Biology",
+      class_division: "A",
+      academic_year: "2025-2026",
+      face_enrolled: false,
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/student-login"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    fireEvent.change(screen.getByLabelText("Student email"), {
+      target: { value: "student@example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "student-password" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
+
+    expect(await screen.findByRole("heading", { name: "Welcome, Test Student" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Account setup" })).toBeTruthy();
+    expect(api.get).toHaveBeenCalledWith("/attendance/my-dashboard");
+  });
+
+  it("shows a clear pending-approval message on student login", async () => {
+    api.post.mockRejectedValue({
+      response: {
+        data: {
+          detail: {
+            code: "REGISTRATION_PENDING",
+            message: "Your student application is awaiting administrator approval.",
+          },
+        },
+      },
+    });
+    render(
+      <MemoryRouter initialEntries={["/student-login"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    fireEvent.change(screen.getByLabelText("Student email"), {
+      target: { value: "pending@example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "student-password" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
+
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Your student application is awaiting administrator approval.",
+    );
+    expect(localStorage.getItem("facetrack_token")).toBeNull();
+  });
+
+  it("links students from general sign-in to the student registration flow", async () => {
+    render(
+      <MemoryRouter initialEntries={["/login"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "Student sign in" }));
+    expect(await screen.findByRole("heading", { name: "Student sign in" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("link", { name: "Register with a student invitation" }));
+    expect(await screen.findByRole("heading", { name: "Create your student account" })).toBeTruthy();
   });
 
   it("renders organization dashboard stats and approves pending corrections", async () => {

@@ -1,7 +1,10 @@
 import csv
 import io
+import logging
 import secrets
+import time
 from datetime import date, datetime, timedelta, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -26,6 +29,8 @@ from app.models import (
     RegistrationInvite,
     Role,
     Site,
+    StudentProfile,
+    StudentRegistrationRequest,
     site_department_assignments,
     User,
     utcnow,
@@ -44,6 +49,8 @@ from app.schemas import (
     SiteCreate,
     SiteResponse,
     SiteUpdate,
+    StudentRegistrationReview,
+    StudentRegistrationReviewItem,
     UserCreate,
     UserDirectoryPage,
     UserResponse,
@@ -52,6 +59,7 @@ from app.schemas import (
 from app.services.attendance import attendance_metrics
 
 router = APIRouter(prefix="/admin", tags=["organization management"])
+logger = logging.getLogger(__name__)
 
 
 def _audit(db: Session, actor: User, action: str, target_type: str, target_id: object, details: str = "") -> None:
@@ -140,6 +148,7 @@ def _invite_conflict(
         RegistrationInvite.organization_id == organization_id,
         RegistrationInvite.email == email,
         RegistrationInvite.used_at.is_(None),
+        RegistrationInvite.revoked_at.is_(None),
         RegistrationInvite.expires_at > now,
     )):
         return "an active invitation already exists for this email"
@@ -163,10 +172,107 @@ def _invite_conflict(
             RegistrationInvite.organization_id == organization_id,
             invite_field == identifier,
             RegistrationInvite.used_at.is_(None),
+            RegistrationInvite.revoked_at.is_(None),
             RegistrationInvite.expires_at > now,
         )):
             return f"{label} number is already assigned to an active invitation"
     return None
+
+
+def _student_registration_item(
+    registration: StudentRegistrationRequest,
+    user: User,
+    department: Department | None,
+    profile: StudentProfile | None,
+) -> dict[str, object]:
+    return {
+        "id": registration.id,
+        "email": user.email,
+        "full_name": user.full_name,
+        "student_number": user.student_number or "",
+        "department_name": department.name if department is not None else None,
+        "phone_number": profile.phone_number if profile is not None else None,
+        "course": profile.course if profile is not None else None,
+        "class_division": profile.class_division if profile is not None else None,
+        "academic_year": profile.academic_year if profile is not None else None,
+        "status": registration.status,
+        "submitted_at": registration.submitted_at,
+    }
+
+
+@router.get(
+    "/student-registrations",
+    response_model=list[StudentRegistrationReviewItem],
+)
+def student_registrations(
+    registration_status: Literal["pending", "approved", "rejected"] = Query(
+        default="pending",
+        alias="status",
+    ),
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> list[dict[str, object]]:
+    rows = db.execute(
+        select(StudentRegistrationRequest, User, Department, StudentProfile)
+        .join(User, User.id == StudentRegistrationRequest.user_id)
+        .outerjoin(Department, Department.id == User.department_id)
+        .outerjoin(StudentProfile, StudentProfile.user_id == User.id)
+        .where(
+            StudentRegistrationRequest.organization_id == actor.organization_id,
+            StudentRegistrationRequest.status == registration_status,
+        )
+        .order_by(StudentRegistrationRequest.submitted_at, StudentRegistrationRequest.id)
+    ).all()
+    return [
+        _student_registration_item(registration, user, department, profile)
+        for registration, user, department, profile in rows
+    ]
+
+
+@router.post(
+    "/student-registrations/{registration_id}/review",
+    response_model=StudentRegistrationReviewItem,
+)
+def review_student_registration(
+    registration_id: int,
+    payload: StudentRegistrationReview,
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    registration = db.scalar(
+        select(StudentRegistrationRequest)
+        .where(
+            StudentRegistrationRequest.id == registration_id,
+            StudentRegistrationRequest.organization_id == actor.organization_id,
+        )
+        .with_for_update()
+    )
+    if registration is None:
+        raise HTTPException(status_code=404, detail="Student registration request not found")
+    if registration.status != "pending":
+        raise HTTPException(status_code=409, detail="This student registration request was already reviewed")
+
+    registration.status = "approved" if payload.approve else "rejected"
+    registration.reviewed_at = utcnow()
+    registration.reviewer_id = actor.id
+    registration.review_reason = payload.reason
+    registration.user.is_active = payload.approve
+    _audit(
+        db,
+        actor,
+        f"student.registration_{registration.status}",
+        "user",
+        registration.user_id,
+        f"status={registration.status}",
+    )
+    db.commit()
+    profile = registration.user.student_profile
+    return _student_registration_item(
+        registration,
+        registration.user,
+        registration.user.department,
+        profile,
+    )
 
 
 @router.get("/users", response_model=list[UserResponse])
@@ -185,6 +291,7 @@ def user_directory(
     search: str | None = Query(default=None, max_length=160),
     role: str | None = Query(default=None, pattern="^(admin|manager|employee|student)$"),
     department_id: int | None = None,
+    course: str | None = Query(default=None, max_length=120),
     active: bool | None = None,
     sort_by: str = Query(default="full_name", pattern="^(full_name|email|role|created_at)$"),
     descending: bool = False,
@@ -193,16 +300,36 @@ def user_directory(
     actor: User = Depends(require_manager),
     db: Session = Depends(get_db),
 ) -> UserDirectoryPage:
+    request_started = time.perf_counter()
     query = _directory_query(actor, db, search, role, department_id, active)
+    if course and course.strip():
+        query = query.join(StudentProfile, StudentProfile.user_id == User.id).where(
+            func.lower(StudentProfile.course) == course.strip().lower()
+        )
+    count_started = time.perf_counter()
     total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
+    count_query_ms = (time.perf_counter() - count_started) * 1000
     ordering = getattr(User, sort_by).desc() if descending else getattr(User, sort_by).asc()
-    people = db.scalars(query.order_by(ordering, User.id).offset(offset).limit(limit))
-    return UserDirectoryPage(
+    page_started = time.perf_counter()
+    people = list(db.scalars(query.order_by(ordering, User.id).offset(offset).limit(limit)))
+    page_query_ms = (time.perf_counter() - page_started) * 1000
+    result = UserDirectoryPage(
         items=[UserResponse.model_validate(person) for person in people],
         total=total,
         offset=offset,
         limit=limit,
     )
+    logger.info(
+        "people_directory_loaded actor_role=%s total=%d page_count=%d "
+        "count_query_ms=%.1f page_query_ms=%.1f total_ms=%.1f",
+        actor.role,
+        total,
+        len(people),
+        count_query_ms,
+        page_query_ms,
+        (time.perf_counter() - request_started) * 1000,
+    )
+    return result
 
 
 @router.get("/users/export.csv")
@@ -334,7 +461,7 @@ async def import_user_invites(
                     employee_number=employee_number,
                     student_number=student_number,
                     token_hash=token_hash(raw_token),
-                    expires_at=now + timedelta(days=7),
+                    expires_at=now + timedelta(days=validated.expires_in_days),
                 ),
                 raw_token,
             ))
@@ -433,7 +560,7 @@ def create_invite(
         employee_number=payload.employee_number,
         student_number=payload.student_number,
         token_hash=token_hash(raw_token),
-        expires_at=utcnow() + timedelta(days=7),
+        expires_at=utcnow() + timedelta(days=payload.expires_in_days),
     )
     db.add(invite)
     try:
@@ -443,7 +570,163 @@ def create_invite(
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail="Email or employee/student number is already assigned") from exc
-    return {"invitation_token": raw_token, "email": email, "expires_at": invite.expires_at}
+    return {
+        "invitation_token": raw_token,
+        "email": email,
+        "expires_at": invite.expires_at,
+        "expires_in_days": payload.expires_in_days,
+    }
+
+
+def _invitation_status(invite: RegistrationInvite, now: datetime) -> str:
+    if invite.used_at is not None:
+        return "used"
+    if invite.revoked_at is not None:
+        return "revoked"
+    expires_at = invite.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if expires_at <= now:
+        return "expired"
+    return "active"
+
+
+@router.post("/invitations", status_code=status.HTTP_201_CREATED)
+def create_managed_invitation(
+    payload: InviteCreate,
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    if payload.department_id is not None:
+        department = db.get(Department, payload.department_id)
+        if department is None or department.organization_id != actor.organization_id:
+            raise HTTPException(status_code=404, detail="Department not found in your organization")
+
+    email = str(payload.email).lower()
+    conflict = _invite_conflict(
+        db,
+        actor.organization_id,
+        email,
+        payload.employee_number,
+        payload.student_number,
+    )
+    if conflict:
+        raise HTTPException(status_code=409, detail=conflict)
+
+    raw_token = secrets.token_urlsafe(32)
+    now = utcnow()
+    invite = RegistrationInvite(
+        organization_id=actor.organization_id,
+        department_id=payload.department_id,
+        email=email,
+        role=payload.role,
+        employee_number=payload.employee_number,
+        student_number=payload.student_number,
+        token_hash=token_hash(raw_token),
+        expires_at=now + timedelta(days=payload.expires_in_days),
+    )
+    db.add(invite)
+    try:
+        db.flush()
+        _audit(
+            db,
+            actor,
+            "invite.created",
+            "invite",
+            invite.id,
+            f"role={invite.role}; expires_in_days={payload.expires_in_days}",
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Email or employee/student number is already assigned") from exc
+    return {
+        "id": invite.id,
+        "invitation_token": raw_token,
+        "email": email,
+        "role": invite.role,
+        "expires_at": invite.expires_at,
+        "expires_in_days": payload.expires_in_days,
+    }
+
+
+@router.get("/invitations")
+def list_managed_invitations(
+    status_filter: Literal["all", "active", "used", "expired", "revoked"] = Query(
+        default="all", alias="status"
+    ),
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> list[dict[str, object]]:
+    now = utcnow()
+    query = (
+        select(RegistrationInvite, Department.name)
+        .outerjoin(Department, Department.id == RegistrationInvite.department_id)
+        .where(RegistrationInvite.organization_id == actor.organization_id)
+    )
+    if status_filter == "active":
+        query = query.where(
+            RegistrationInvite.used_at.is_(None),
+            RegistrationInvite.revoked_at.is_(None),
+            RegistrationInvite.expires_at > now,
+        )
+    elif status_filter == "used":
+        query = query.where(RegistrationInvite.used_at.is_not(None))
+    elif status_filter == "expired":
+        query = query.where(
+            RegistrationInvite.used_at.is_(None),
+            RegistrationInvite.revoked_at.is_(None),
+            RegistrationInvite.expires_at <= now,
+        )
+    elif status_filter == "revoked":
+        query = query.where(RegistrationInvite.revoked_at.is_not(None))
+
+    return [
+        {
+            "id": invite.id,
+            "email": invite.email,
+            "role": invite.role,
+            "department_id": invite.department_id,
+            "department_name": department_name,
+            "employee_number": invite.employee_number,
+            "student_number": invite.student_number,
+            "created_at": invite.created_at,
+            "expires_at": invite.expires_at,
+            "used_at": invite.used_at,
+            "revoked_at": invite.revoked_at,
+            "status": _invitation_status(invite, now),
+        }
+        for invite, department_name in db.execute(
+            query.order_by(RegistrationInvite.created_at.desc()).limit(500)
+        )
+    ]
+
+
+@router.post("/invitations/{invitation_id}/revoke")
+def revoke_managed_invitation(
+    invitation_id: int,
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    invite = db.scalar(
+        select(RegistrationInvite)
+        .where(
+            RegistrationInvite.id == invitation_id,
+            RegistrationInvite.organization_id == actor.organization_id,
+        )
+        .with_for_update()
+    )
+    if invite is None:
+        raise HTTPException(status_code=404, detail="Invitation not found")
+    if invite.used_at is not None or invite.revoked_at is not None:
+        raise HTTPException(status_code=409, detail="Invitation has already been used or revoked")
+
+    invite.revoked_at = utcnow()
+    _audit(db, actor, "invite.revoked", "invite", invite.id)
+    db.commit()
+    return {"id": invite.id, "status": _invitation_status(invite, utcnow())}
 
 
 @router.get("/users/managers", response_model=list[UserResponse])
@@ -476,6 +759,14 @@ def update_user(
     )
     if target is None:
         raise HTTPException(status_code=404, detail="User not found")
+    if (
+        target.student_registration_request is not None
+        and target.student_registration_request.status in {"pending", "rejected"}
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Student applications must be approved before account details can be changed.",
+        )
     if actor.role == Role.MANAGER.value:
         department_ids = managed_department_ids(db, actor)
         if target.department_id not in department_ids:
@@ -566,6 +857,55 @@ def list_departments(
         }
         for department in departments
     ]
+
+
+@router.get("/department-course-options")
+def search_department_course_options(
+    search: str = Query(min_length=1, max_length=120),
+    actor: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, list[dict[str, int | str]] | list[str]]:
+    trimmed_search = search.strip()
+    if not trimmed_search:
+        return {"departments": [], "courses": []}
+    normalized_search = trimmed_search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{normalized_search}%"
+    department_query = select(Department).where(
+        Department.organization_id == actor.organization_id,
+        Department.name.ilike(pattern, escape="\\"),
+    )
+    course_expression = func.trim(StudentProfile.course)
+    course_query = (
+        select(course_expression)
+        .join(User, User.id == StudentProfile.user_id)
+        .where(
+            User.organization_id == actor.organization_id,
+            User.role == Role.STUDENT.value,
+            StudentProfile.course.is_not(None),
+            course_expression != "",
+            course_expression.ilike(pattern, escape="\\"),
+        )
+    )
+    if actor.role == Role.MANAGER.value:
+        department_ids = managed_department_ids(db, actor)
+        department_query = department_query.where(
+            Department.id.in_(department_ids) if department_ids else False
+        )
+        course_query = course_query.where(
+            User.department_id.in_(department_ids) if department_ids else False
+        )
+
+    departments = db.scalars(department_query.order_by(Department.name))
+    course_values = db.scalars(course_query.order_by(course_expression))
+    course_names: dict[str, str] = {}
+    for value in course_values:
+        name = str(value).strip()
+        if name:
+            course_names.setdefault(name, name)
+    return {
+        "departments": [{"id": department.id, "name": department.name} for department in departments],
+        "courses": sorted(course_names.values(), key=lambda name: (name.casefold(), name)),
+    }
 
 
 @router.post(
@@ -693,6 +1033,15 @@ def set_user_activation(
     target = db.scalar(select(User).where(User.id == user_id, User.organization_id == actor.organization_id))
     if target is None:
         raise HTTPException(status_code=404, detail="User not found")
+    if (
+        payload.is_active
+        and target.student_registration_request is not None
+        and target.student_registration_request.status in {"pending", "rejected"}
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Pending or rejected student applications cannot be activated outside the approval workflow.",
+        )
     if target.id == actor.id and not payload.is_active:
         raise HTTPException(status_code=422, detail="You cannot deactivate your own account")
     target.is_active = payload.is_active
@@ -702,6 +1051,49 @@ def set_user_activation(
     _audit(db, actor, "user.activation_changed", "user", target.id, f"is_active={target.is_active}")
     db.commit()
     return {"id": target.id, "is_active": target.is_active}
+
+
+@router.delete("/students/{student_id}")
+def soft_delete_student(
+    student_id: int,
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    student = db.scalar(
+        select(User).where(
+            User.id == student_id,
+            User.organization_id == actor.organization_id,
+            User.role == Role.STUDENT.value,
+        )
+    )
+    if student is None:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    changed = student.is_active or student.face_profile is not None
+    student.is_active = False
+    student.face_embedding = None
+    for session in db.scalars(
+        select(AuthSession).where(
+            AuthSession.user_id == student.id,
+            AuthSession.revoked_at.is_(None),
+        )
+    ):
+        session.revoked_at = utcnow()
+    if changed:
+        _audit(
+            db,
+            actor,
+            "student.soft_deleted",
+            "user",
+            student.id,
+            f"student_number={student.student_number or ''}; biometric_template_removed=true",
+        )
+    db.commit()
+    return {
+        "id": student.id,
+        "is_active": student.is_active,
+        "face_enrolled": student.face_profile is not None,
+    }
 
 
 @router.get("/login-history")

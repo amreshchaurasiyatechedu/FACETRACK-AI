@@ -16,6 +16,83 @@ class RegisterRequest(BaseModel):
     password: str = Field(min_length=12, max_length=128)
 
 
+class StudentRegistrationPreviewRequest(BaseModel):
+    invitation_token: str = Field(min_length=20, max_length=200)
+
+
+class StudentRegistrationPreviewResponse(BaseModel):
+    email: EmailStr
+    student_number: str
+    organization_name: str
+    department_name: str | None = None
+
+
+class InvitationValidationResponse(BaseModel):
+    email: EmailStr
+    role: Literal["admin", "manager", "employee", "student"]
+    student_number: str | None = None
+    organization_name: str
+    department_name: str | None = None
+    expires_at: datetime
+
+
+class StudentRegistrationSubmission(BaseModel):
+    invitation_token: str = Field(min_length=20, max_length=200)
+    email: EmailStr
+    full_name: str = Field(min_length=1, max_length=160)
+    student_number: str = Field(min_length=1, max_length=64)
+    phone_number: str = Field(min_length=1, max_length=32)
+    course: str = Field(min_length=1, max_length=120)
+    class_division: str = Field(min_length=1, max_length=80)
+    academic_year: str = Field(min_length=1, max_length=32)
+    password: str = Field(min_length=12, max_length=128)
+
+    @field_validator(
+        "full_name",
+        "student_number",
+        "phone_number",
+        "course",
+        "class_division",
+        "academic_year",
+    )
+    @classmethod
+    def normalize_required_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("This field must not be blank")
+        return normalized
+
+
+class StudentRegistrationAccepted(BaseModel):
+    status: Literal["pending"]
+    message: str
+
+
+class StudentRegistrationReview(BaseModel):
+    approve: bool
+    reason: str | None = Field(default=None, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str | None) -> str | None:
+        normalized = value.strip() if value is not None else None
+        return normalized or None
+
+
+class StudentRegistrationReviewItem(BaseModel):
+    id: int
+    email: EmailStr
+    full_name: str
+    student_number: str
+    department_name: str | None = None
+    phone_number: str | None = None
+    course: str | None = None
+    class_division: str | None = None
+    academic_year: str | None = None
+    status: Literal["pending", "approved", "rejected"]
+    submitted_at: datetime
+
+
 class RefreshRequest(BaseModel):
     refresh_token: str
 
@@ -37,6 +114,10 @@ class PasswordResetConfirm(BaseModel):
 
 class ProfileUpdate(BaseModel):
     full_name: str = Field(min_length=1, max_length=160)
+    phone_number: str | None = Field(default=None, max_length=32)
+    course: str | None = Field(default=None, max_length=120)
+    class_division: str | None = Field(default=None, max_length=80)
+    academic_year: str | None = Field(default=None, max_length=32)
 
     @field_validator("full_name")
     @classmethod
@@ -45,6 +126,13 @@ class ProfileUpdate(BaseModel):
         if not value:
             raise ValueError("full_name must not be blank")
         return value
+
+    @field_validator("phone_number", "course", "class_division", "academic_year")
+    @classmethod
+    def normalize_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
 
 
 class PasswordChange(BaseModel):
@@ -113,6 +201,7 @@ class InviteCreate(BaseModel):
     department_id: int | None = None
     employee_number: str | None = Field(default=None, min_length=1, max_length=64)
     student_number: str | None = Field(default=None, min_length=1, max_length=64)
+    expires_in_days: int = Field(default=7, ge=1, le=90)
 
     @field_validator("employee_number", "student_number")
     @classmethod
@@ -122,6 +211,8 @@ class InviteCreate(BaseModel):
     @model_validator(mode="after")
     def validate_role_identifier(self) -> "InviteCreate":
         _validate_role_identifier(self.role, self.employee_number, self.student_number)
+        if self.role == "student" and self.student_number is None:
+            raise ValueError("student invitations require a student number")
         return self
 
 
@@ -171,6 +262,13 @@ class CorrectionCreate(BaseModel):
     requested_check_out: datetime | None = None
 
 
+class ManualAttendanceExceptionCreate(BaseModel):
+    requested_work_date: date
+    requested_site_id: int = Field(gt=0)
+    requested_check_in: datetime
+    reason: str = Field(min_length=5, max_length=1000)
+
+
 class CorrectionReview(BaseModel):
     approve: bool
 
@@ -185,6 +283,13 @@ class UserResponse(BaseModel):
     is_active: bool
     face_enrolled: bool = False
     department_id: int | None = None
+    department_name: str | None = None
+    phone_number: str | None = None
+    course: str | None = None
+    class_division: str | None = None
+    academic_year: str | None = None
+    registration_status: str = "not_required"
+    account_status: str = "active"
     model_config = ConfigDict(from_attributes=True)
 
 
@@ -271,6 +376,7 @@ class AttendanceResponse(BaseModel):
     work_date: str
     checked_in_at: datetime
     checked_out_at: datetime | None = None
+    record_source: str = "standard"
     latitude: float | None = None
     longitude: float | None = None
     gps_accuracy_meters: float | None = None

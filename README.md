@@ -48,7 +48,7 @@ The codebase is suitable for experimenting with an **AI attendance management sy
 - **Authentication and roles:** Invitation-based registration, sign-in, access and refresh tokens, logout, password changes and resets, active-session management, and API-enforced role and department scopes.
 - **Face enrollment and verification:** Consent-based enrollment; encrypted face embeddings; image quality and single-face checks; DeepFace/RetinaFace anti-spoof signals; randomized blink and head-turn challenges evaluated with MediaPipe landmarks.
 - **GPS and geofencing:** Location is requested during an attendance action, and the API checks submitted coordinates, reported accuracy, and distance to an active site. Sites can be organization-wide or assigned to departments.
-- **Attendance:** Check-in and check-out, daily and monthly records, attendance summaries and trends, policy-based lateness and early departure, holidays, and correction requests with management review.
+- **Attendance:** Check-in and check-out, daily and monthly records, attendance summaries and trends, policy-based lateness and early departure, holidays, correction requests, and audited manual exception review.
 - **Role dashboards:** Live management dashboard data with date filters, department analytics, attendance records, correction approvals, and Excel/CSV/PDF exports; employee and student dashboards with personal statistics, trends, attendance records, and self-scoped exports.
 - **Administration:** People directory, invitation and CSV import workflows, departments and managers, sites and geofences, organization attendance policy, holidays, audit logs, login history, recognition attempts, and location-verification review.
 - **Reports:** Daily, weekly, monthly, employee, student, department, late-arrival, absence, working-hours, and administrator-only location-verification reports. Available formats are CSV, Excel, and PDF.
@@ -92,6 +92,7 @@ Dashboard, face enrollment, attendance check-in, GPS verification, attendance hi
 | Local container setup | Docker Compose, Nginx |
 
 The configured face model defaults to DeepFace `Facenet512`. The backend uses RetinaFace for face detection and MediaPipe landmarks for the blink/head-turn challenge. Model and detector behavior should be evaluated on representative, consented data before deployment.
+On first use, DeepFace may download face and anti-spoof model weights to its local user cache; allow outbound access to the model host during setup. Subsequent requests use the cached weights.
 
 ## Architecture
 
@@ -132,15 +133,25 @@ flowchart TD
     E -->|"Fail or inconclusive"| X["No enrollment; user can retry"]
     B -->|"Already enrolled or not required"| G["User starts check-in or check-out"]
     F --> G
-    G --> H["Browser captures challenge frames and requests GPS"]
-    H --> I["API validates challenge, liveness, face match, and policy"]
-    I --> J["API checks GPS accuracy and site geofence"]
-    J -->|"All required checks pass"| K["API writes attendance and verification records"]
-    J -->|"Any required check fails"| X
-    K --> L["Dashboards, attendance history, and reports read saved data"]
+    G --> H["Browser captures challenge frames"]
+    H --> I["API verifies liveness and face; returns short-lived proof"]
+    I -->|"Pass"| J["Browser requests GPS"]
+    J --> K["API validates GPS accuracy and site geofence"]
+    K -->|"All required checks pass"| L["API consumes proof and writes attendance"]
+    I -->|"Fail or inconclusive"| X
+    K -->|"Any required check fails"| X
+    L --> M["Dashboards, attendance history, and reports read saved data"]
 ```
 
-The browser captures eight frames for each randomized liveness prompt. The API evaluates the prompt-aligned frames, verifies the enrolled face when required, validates the GPS reading against the site's geofence, then records attendance only if the organization's enabled checks pass. Camera and location access are initiated for the relevant enrollment or attendance action; location is not collected continuously in the background.
+The browser captures twelve frames for each of two randomized liveness prompts (24 total), giving the blink prompt a wider sampling window while keeping the request within the API's 32-frame cap. The API validates decoded frames with temporal MediaPipe Face Mesh tracking, tolerates isolated face-landmark misses only when each prompt still has sufficient face coverage, and evaluates a blink relative to that capture's open-eye baseline. It then chooses a clear, open-eye frame from the blink segment for RetinaFace anti-spoof screening and face matching; it does not use a possibly turned final frame as the identity image. It submits those frames to `/attendance/verify-face` before requesting GPS. When face and liveness verification pass, the API returns a short-lived, user- and operation-bound proof. The browser then requests GPS and submits the proof with the attendance request; the API validates the location and consumes the proof in the same transaction that writes attendance. Failed or inconclusive face/liveness checks do not request GPS or record attendance, and the proof cannot be reused. Camera and location access are initiated for the relevant action; location is not collected continuously in the background.
+
+Face image and liveness failures return an HTTP `detail` object with a stable `code` and a user-facing `message`. Codes distinguish invalid or poor-quality images, missing or multiple faces, faces outside the frame or too far away, model availability, face mismatch, and failed versus inconclusive liveness. Development responses include aggregate frame, face, eye-landmark, and blink diagnostics; production responses do not expose those diagnostics, and no response or log contains raw frames or biometric templates. The capture counter distinguishes attempted and successfully encoded JPEG frames from frames the backend actually received, decoded, and analyzed. An anti-spoof model flag is returned as `SPOOF_SUSPECTED` and recorded as inconclusive, not as proof that a spoof occurred; it still rejects the operation and requires a retry. A failed or inconclusive result never records attendance or completes enrollment. Webcam blink thresholds remain heuristic and must be validated on the deployment's actual cameras and lighting; automated tests do not substitute for that calibration.
+
+For a legitimate camera or accessibility failure, employees and students can submit a separate manual attendance exception with a date, site, claimed check-in time, and reason. Submission never creates attendance. An administrator or department-authorized manager must approve it; only then is a record created with `record_source=manual_exception`, `face_verified=false`, `location_verified=false`, and no claimed GPS coordinates. This is an audited manual exception, not face/GPS verification or an automatic fallback. Approval is blocked if a record already exists for that user and date.
+
+Student self-registration is invitation-bound. Administrators can generate organization-scoped invitations from People, choose a role and an expiry from 1 to 90 days, list/filter invitations, and revoke unused tokens. The token is shown only once and only its hash is stored. `/student-register` validates the invitation and accepts student invitations only; single-use tokens are consumed transactionally after the student account and pending approval request are created. Course suggestions search complete student course values and department names within the invitation's organization using case-insensitive substring matching; choosing a suggestion is optional, and the department remains fixed by the invitation. Submissions create an inactive account and a pending approval request; they do not issue authentication tokens. Administrators review the request from People or the student-registration API. Pending and rejected requests cannot be activated through the general account-activation route. Once approved, the student can sign in at `/student-login`, complete their profile, view the student dashboard, and use attendance subject to the organization's existing face and location policy.
+
+The People directory supports department and course filters. Student removal is a soft deactivation: only administrators can perform it; active sessions and the stored face profile are revoked/removed, while attendance and audit history are retained. Permanent user deletion is not exposed by this workflow.
 
 ## Project structure
 
@@ -214,7 +225,7 @@ erDiagram
     USERS ||--o{ DEVICES : registers
 ```
 
-Primary tables include `organizations`, `roles`, `users`, `departments`, `sites`, `site_department_assignments`, `geofences`, `attendance_policies`, `attendance_holidays`, `face_profiles`, `attendance_records`, `location_verifications`, and `attendance_correction_requests`. Authentication, audit, and verification records are stored in `auth_sessions`, `login_events`, `password_reset_tokens`, `registration_invites`, `liveness_challenges`, `recognition_attempts`, and `audit_logs`; `notifications` and `devices` currently have schema support only.
+Primary tables include `organizations`, `roles`, `users`, `departments`, `student_profiles`, `student_registration_requests`, `sites`, `site_department_assignments`, `geofences`, `attendance_policies`, `attendance_holidays`, `face_profiles`, `attendance_records`, `location_verifications`, and `attendance_correction_requests`. Authentication, audit, and verification records are stored in `auth_sessions`, `login_events`, `password_reset_tokens`, `registration_invites`, `liveness_challenges`, `recognition_attempts`, and `audit_logs`; `notifications` and `devices` currently have schema support only.
 
 An attendance record is unique per user and work date. Employee and student numbers are unique within an organization; user email is globally unique in the current schema. Apply schema changes with `alembic upgrade head`; do not edit the database schema manually.
 
@@ -318,6 +329,10 @@ Configuration examples are provided in the root `.env.example` and `backend/.env
 | `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | Initial administrator account; password must be at least 12 characters and not a placeholder | Yes to seed |
 | `ACCESS_TOKEN_MINUTES`, `REFRESH_TOKEN_DAYS` | Access- and refresh-token lifetimes | Optional |
 | `FACE_MODEL`, `FACE_DISTANCE_THRESHOLD` | Face embedding model and match threshold | Optional; validate before deployment |
+| `FACE_DETECTION_CONFIDENCE_THRESHOLD`, `FACE_DUPLICATE_IOU_THRESHOLD`, `FACE_MIN_WIDTH_RATIO`, `FACE_MIN_HEIGHT_RATIO` | Single-face confidence, duplicate-box suppression, and minimum frame-relative face size | Optional; calibrate with consented camera tests |
+| `FACE_PROCESSING_TIMEOUT_SECONDS` | Maximum time allowed for liveness, face matching, and enrollment processing (1–300 seconds; default 60) | Optional |
+| `FACE_MESH_DETECTION_CONFIDENCE`, `FACE_MESH_TRACKING_CONFIDENCE`, `FACE_LIVENESS_FRAME_COVERAGE` | Landmark tracking thresholds and minimum usable-frame coverage | Optional; validate on deployment cameras |
+| `FACE_BLINK_CLOSED_EAR_RATIO`, `FACE_BLINK_OPEN_EAR_RATIO`, `FACE_BLINK_MINIMUM_OPEN_EAR`, `FACE_HEAD_TURN_MINIMUM_DELTA`, `FACE_HEAD_RETURN_MAX_DELTA` | Blink and head-movement challenge thresholds | Optional; validate with consented users and accessibility review |
 | `MAX_IMAGE_BYTES`, `MAX_LIVENESS_UPLOAD_BYTES`, `MAX_GPS_ACCURACY_METERS` | Image, challenge-upload, and location-accuracy limits | Optional |
 | `CORS_ORIGINS`, `FRONTEND_BASE_URL` | Allowed browser origins and password-reset links | Set for each environment |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL` | SMTP delivery for password-reset messages | Optional; needed for email delivery |
@@ -344,6 +359,10 @@ The API is mounted at both `/api` (compatibility prefix) and `/api/v1` (recommen
 | Method | Endpoint | Purpose | Authentication |
 | --- | --- | --- | --- |
 | `POST` | `/auth/register` | Register an invited user | Valid invitation; no bearer token |
+| `POST` | `/auth/invitations/validate` | Validate an unused, unexpired, non-revoked invitation and return its role and organization details | Valid invitation; public |
+| `POST` | `/auth/student-registration/preview` | Verify a student invitation and return its bound organization/student ID | Valid student invitation; public |
+| `POST` | `/auth/student-registration/course-options?search=...` | Search existing student course and department names for the invitation's organization | Valid student invitation; public |
+| `POST` | `/auth/student-registration` | Submit a pending student application without issuing tokens | Valid single-use student invitation; public |
 | `POST` | `/auth/login` | Sign in and issue tokens | Public |
 | `POST` | `/auth/refresh` | Rotate access and refresh tokens | Refresh token |
 | `POST` | `/auth/logout` | Revoke the current session | Bearer token |
@@ -362,14 +381,21 @@ Manager access includes administrators; manager results are limited to assigned 
 | Method | Endpoint | Purpose | Access |
 | --- | --- | --- | --- |
 | `GET` | `/admin/users` | List users | Admin or manager; scoped |
-| `GET` | `/admin/users/directory` | Search, filter, sort, and paginate the directory | Admin or manager; scoped |
+| `GET` | `/admin/users/directory` | Search, filter (including exact course), sort, and paginate the directory | Admin or manager; scoped |
+| `GET` | `/admin/department-course-options?search=...` | Search organization departments and existing student course names | Bearer token; organization/department-scoped |
 | `GET` | `/admin/users/export.csv` | Export the user directory | Admin or manager; scoped |
 | `POST` | `/admin/users/import` | Import CSV and issue invitations | Admin only |
 | `POST` | `/admin/users` | Create a user | Admin or manager; scoped |
-| `POST` | `/admin/invites` | Create a registration invitation | Admin or manager; scoped |
+| `POST` | `/admin/invitations` | Create an organization-scoped invitation with a configurable expiry | Admin only |
+| `GET` | `/admin/invitations?status=all` | List invitations; `status` may be `all`, `active`, `used`, `expired`, or `revoked` | Admin only |
+| `POST` | `/admin/invitations/{invitation_id}/revoke` | Revoke an unused invitation | Admin only |
+| `POST` | `/admin/invites` | Create a manager-scoped employee invitation (compatibility endpoint) | Admin or manager; scoped |
 | `GET` | `/admin/users/managers` | List managers | Admin only |
 | `PUT` | `/admin/users/{user_id}` | Update a user | Admin or manager; scoped |
 | `PATCH` | `/admin/users/{user_id}/activation` | Activate or deactivate a user | Admin only |
+| `DELETE` | `/admin/students/{student_id}` | Soft-deactivate a student, remove their face profile, and preserve attendance/audit history | Admin only |
+| `GET` | `/admin/student-registrations?status=pending` | List organization student applications by review status | Admin only |
+| `POST` | `/admin/student-registrations/{registration_id}/review` | Approve or reject a student application | Admin only |
 | `GET` | `/admin/users/{user_id}/attendance` | Read a user's attendance history | Admin or manager; scoped |
 | `GET` | `/admin/departments` | List departments | Admin or manager; scoped |
 | `POST` | `/admin/departments` | Create a department | Admin only |
@@ -397,15 +423,17 @@ Attendance records are limited to the current user or to the management role's p
 | Method | Endpoint | Purpose | Access |
 | --- | --- | --- | --- |
 | `POST` | `/attendance/liveness/challenge` | Create a short-lived liveness challenge | Bearer token |
-| `POST` | `/attendance/enroll` | Enroll a face profile from challenge frames | Bearer token; current user |
+| `POST` | `/attendance/enroll` | Enroll a face profile from challenge frames; returns enrollment confirmation and development-only aggregate diagnostics | Bearer token; current user |
+| `POST` | `/attendance/verify-face` | Verify challenge frames before the client requests GPS; returns a short-lived proof | Bearer token; current user |
 | `DELETE` | `/attendance/face-profile` | Remove the current user's face profile and consent | Bearer token; current user |
-| `POST` | `/attendance/check-in` | Submit a check-in | Bearer token; current user |
-| `POST` | `/attendance/check-out` | Submit a check-out | Bearer token; current user |
+| `POST` | `/attendance/check-in` | Submit GPS and the one-time face proof to check in | Bearer token; current user |
+| `POST` | `/attendance/check-out` | Submit GPS and the one-time face proof to check out | Bearer token; current user |
 | `GET` | `/attendance/records` | Read attendance records | Bearer token; owner or authorized admin/manager, with manager scope |
 | `GET` | `/attendance/monthly` | Read a monthly attendance calendar/summary | Bearer token; current user |
-| `POST` | `/attendance/corrections` | Request an attendance correction | Bearer token; current user |
-| `GET` | `/attendance/corrections` | List permitted correction requests | Bearer token; owner or authorized admin/manager, with manager scope |
-| `POST` | `/attendance/corrections/{request_id}/review` | Approve or reject a correction | Admin or manager; department-scoped |
+| `POST` | `/attendance/corrections` | Request a correction to an existing attendance record | Bearer token; current user |
+| `POST` | `/attendance/manual-exceptions` | Submit a pending camera/accessibility exception; does not create attendance | Employee or student; current user |
+| `GET` | `/attendance/corrections` | List permitted correction and manual exception requests | Bearer token; owner or authorized admin/manager, with manager scope |
+| `POST` | `/attendance/corrections/{request_id}/review` | Approve or reject a correction or manual exception | Admin or manager; department-scoped |
 | `GET` | `/attendance/summary` | Read management attendance summary | Admin or manager; scoped |
 | `GET` | `/attendance/trend` | Read management attendance trends | Admin or manager; scoped |
 | `GET` | `/attendance/dashboard` | Read management dashboard data | Admin or manager; scoped |
